@@ -19,10 +19,44 @@
 //!
 //! A WARP QUIC DATAGRAM's leading `0x00` is the Context ID, while an HTTP/2
 //! DATAGRAM capsule's leading `0x00` is the capsule type. They are unrelated.
+//!
+//! # Carrier lifetime
+//!
+//! Everything whose `Drop` would tear the tunnel down — the quinn endpoint,
+//! the detour adapter, the `SendRequest`, the CONNECT stream and the HTTP/3
+//! connection driver — is owned by **one** task. That task polls the driver,
+//! both packet shuttles and the CONNECT stream concurrently; the first one to
+//! finish ends the carrier and releases every handle together. There is no
+//! second place that can mark the tunnel dead, and no task that can be left
+//! behind holding a stale connection.
+//!
+//! The driver starts being polled *during* the CONNECT handshake, not after
+//! it: `poll_control` is what accepts the peer's control/QPACK streams and
+//! reads its SETTINGS, and a handshake that races a parked driver is a
+//! scheduling-dependent handshake.
+//!
+//! # Flow control
+//!
+//! The upstream shuttle uses `send_datagram_wait`, which blocks for datagram
+//! buffer space instead of letting quinn discard the oldest queued packet.
+//! Back pressure therefore reaches the packet device (and from there the
+//! kernel's TCP stack), which is where congestion control belongs. A slow
+//! link can no longer silently lose the SYN/ACK-sized packets at the head of
+//! the queue — the failure mode that used to present as an unexplained dial
+//! timeout that extra logging happened to mask.
+//!
+//! The tunnel MTU is negotiated against `max_datagram_size()` before the
+//! packet device is created, so a full IP packet always fits one QUIC
+//! DATAGRAM. The path MTU is pinned to the WARP cap on every route and path
+//! MTU discovery is disabled: a connect-ip packet device has a *static* MTU,
+//! so a QUIC path whose MTU grows and shrinks underneath it just produces
+//! windows in which whole IP packets are rejected. quinn's default 1200-byte
+//! start plus a probe loop that needs several RTTs (and backs off for a minute
+//! after a black hole) is what made slow links time out while fast links
+//! worked: on a fast link discovery finishes before the first full packet.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use boring::pkey::PKey;
@@ -31,7 +65,7 @@ use h3::client::SendRequest;
 use h3::ext::Protocol;
 use h3_quinn::Connection as H3QuinnConnection;
 use honk_config::node::Node;
-use quinn::{ClientConfig, TransportConfig, VarInt};
+use quinn::{ClientConfig, SendDatagramError, TransportConfig, VarInt};
 
 use crate::quic::boring::{BoringQuicClientConfig, BoringQuicOptions};
 
@@ -50,21 +84,31 @@ const WARP_PROTOCOL: Protocol = Protocol::CF_CONNECT_IP;
 /// ALPN wire format for a single `h3` protocol.
 const ALPN_H3_WIRE: &[u8] = b"\x02h3";
 
-/// UDP payload size advertised to the edge. WARP endpoints carry 1280-byte IP
-/// packets plus QUIC/H3 overhead, so quinn's conservative 1252 default would
-/// cap path MTU growth below the tunnel MTU and could not carry a whole TUN
-/// packet. Real edges also answer handshakes with flights above the textbook
-/// 1280 bytes (1425 observed from Cloudflare), so the cap is 1452, quinn's
-/// path-MTU-discovery upper bound. A detour re-frames each datagram inside the front node's stream
-/// transport, but that framing does not enlarge the UDP datagram itself (TCP
-/// segments the stream), so the same cap applies on both paths.
-/// Alias of the shared fronted cap, so every QUIC-over-detour path
-/// (Hysteria2, TUIC, Juicity, MASQUE h3) is guaranteed to agree.
+/// UDP payload size used by every QUIC-over-WARP path. WARP endpoints carry
+/// 1280-byte IP packets plus QUIC/H3 overhead, and real edges answer the
+/// handshake with flights above the textbook 1280 bytes (1425 observed from
+/// Cloudflare). A detour re-frames each datagram inside the front node's
+/// stream transport, but TCP segments that stream rather than enlarging the
+/// UDP datagram, so the same cap applies on both paths.
 const MAX_UDP_PAYLOAD_SIZE: u16 = crate::quic::FRONTED_UDP_PAYLOAD_SIZE;
 
-/// DATAGRAM receive buffer. quinn advertises this as
-/// `max_datagram_frame_size`, capped at `u16::MAX`.
-const DATAGRAM_BUFFER_SIZE: usize = 1024 * 1024;
+/// Bytes prepended to every IP packet: `varint(flow 0) || varint(context 0)`.
+/// Both values are zero, so each encodes as a single byte.
+const DATAGRAM_PREFIX_LEN: usize = 2;
+
+/// QUIC DATAGRAM receive buffer. quinn derives the advertised
+/// `max_datagram_frame_size` from this.
+const DATAGRAM_RECV_BUFFER_SIZE: usize = 1024 * 1024;
+
+/// QUIC DATAGRAM send buffer. Deliberately much smaller than quinn's 1 MiB
+/// default: a large queue on a slow link only builds seconds of standing
+/// latency before back pressure reaches the packet device. This bound keeps
+/// that latency bounded while still absorbing a burst of full-size packets.
+const DATAGRAM_SEND_BUFFER_SIZE: usize = 128 * 1024;
+
+/// IPv6 requires a link MTU of at least 1280. A DATAGRAM that cannot carry
+/// that cannot back a connect-ip tunnel at all.
+const MIN_IP_MTU: usize = 1280;
 
 /// QUIC DATAGRAM context ID reserved for IP payloads (RFC 9484 section 5).
 const IP_CONTEXT_ID: u64 = 0;
@@ -109,7 +153,6 @@ pub async fn open_h3(
     }
 
     let (alive, shutdown, shutdown_signal) = MasqueTunnel::liveness();
-    let tun_label = tun_name.to_string();
 
     let sni = config
         .tls
@@ -146,19 +189,54 @@ pub async fn open_h3(
         .body(())?;
     // h3 reads the `:protocol` pseudo-header from the request's extensions.
     request.extensions_mut().insert(WARP_PROTOCOL);
-    let mut request_stream = sender.send_request(request).await.map_err(|error| {
+
+    // The handshake and the connection driver are polled together. Polling the
+    // driver is what accepts the peer's control/QPACK streams and reads its
+    // SETTINGS; parking it until after CONNECT made the handshake depend on
+    // tokio's scheduling. A CONNECT that never answers must also be bounded,
+    // or it holds the node's tunnel mutex forever.
+    // The pinned futures borrow `sender` and `driver`; keeping them inside
+    // their own block ends those borrows before both handles move into the
+    // owner task. `tokio::pin!` shadows the value with a Pin to a hidden
+    // stack slot, so merely dropping the Pin is not enough.
+    let connect_outcome = {
+        let sender_ref = &mut sender;
+        let connect = async move {
+            let mut stream = sender_ref.send_request(request).await.map_err(|error| {
+                anyhow::anyhow!(
+                    "masque node {}: CONNECT-IP request failed: {error}",
+                    node.name
+                )
+            })?;
+            let response = stream.recv_response().await.map_err(|error| {
+                anyhow::anyhow!(
+                    "masque node {}: CONNECT-IP response failed: {error}",
+                    node.name
+                )
+            })?;
+            Ok::<_, anyhow::Error>((stream, response.status()))
+        };
+        tokio::pin!(connect);
+        let driver_poll = std::future::poll_fn(|cx| driver.poll_close(cx));
+        tokio::pin!(driver_poll);
+
+        tokio::time::timeout(connect_timeout, async {
+            tokio::select! {
+                result = &mut connect => result,
+                error = &mut driver_poll => Err(anyhow::anyhow!(
+                    "masque node {}: HTTP/3 connection closed during CONNECT: {error:?}",
+                    node.name
+                )),
+            }
+        })
+        .await
+    };
+    let (request_stream, status) = connect_outcome.map_err(|_| {
         anyhow::anyhow!(
-            "masque node {}: CONNECT-IP request failed: {error}",
+            "masque node {}: CONNECT-IP over HTTP/3 timed out after {connect_timeout:?}",
             node.name
         )
-    })?;
-    let response = request_stream.recv_response().await.map_err(|error| {
-        anyhow::anyhow!(
-            "masque node {}: CONNECT-IP response failed: {error}",
-            node.name
-        )
-    })?;
-    let status = response.status();
+    })??;
     tracing::debug!("masque: connect-ip on {tun_name} answered {status} over h3");
     if !status.is_success() {
         anyhow::bail!(
@@ -167,141 +245,91 @@ pub async fn open_h3(
         );
     }
 
-    let device = TunnelDevice::create(backend, tun_name, preferred, mtu, slot)?;
+    // A DATAGRAM that cannot hold one full IP packet is not a slower tunnel;
+    // it is a tunnel that loses every large packet. Refuse to build one rather
+    // than letting the shuttles fail silently later.
+    let capacity = connection.max_datagram_size().ok_or_else(|| {
+        anyhow::anyhow!(
+            "masque node {}: WARP endpoint did not enable QUIC DATAGRAMs",
+            node.name
+        )
+    })?;
+    let effective_mtu = negotiated_mtu(mtu, capacity).ok_or_else(|| {
+        anyhow::anyhow!(
+            "masque node {}: QUIC DATAGRAM capacity of {capacity} bytes cannot carry \
+             an IPv6 MTU of {MIN_IP_MTU} bytes (configured {mtu}, prefix \
+             {DATAGRAM_PREFIX_LEN}); check the path MTU or lower the tunnel mtu",
+            node.name
+        )
+    })?;
+    tracing::debug!(
+        "masque: {tun_name} uses MTU {effective_mtu} (configured {mtu}, \
+         DATAGRAM capacity {capacity})"
+    );
 
-    // TUN -> endpoint. Each IP packet becomes one QUIC DATAGRAM.
-    let upstream_tun = device.clone();
-    let upstream_conn = connection.clone();
-    let upstream_alive = LivenessGuard::new(Arc::clone(&alive));
-    let upstream_shutdown = shutdown.clone();
-    let mut upstream_signal = shutdown_signal.clone();
-    let upstream_label = tun_label.clone();
-    tokio::spawn(async move {
-        let _alive = upstream_alive;
-        let mut packet = vec![0u8; mtu as usize];
-        let mut packets = 0usize;
-        loop {
-            let outcome = {
-                let read = upstream_tun.recv_packet(&mut packet);
-                tokio::pin!(read);
-                tokio::select! {
-                    result = &mut read => result,
-                    _ = upstream_signal.changed() => break,
-                }
-            };
-            match outcome {
-                Ok(0) => break,
-                Ok(length) => {
-                    packets += 1;
-                    if packets == 1 {
-                        tracing::debug!(
-                            "masque: first packet to {upstream_label}: {length} bytes (h3)"
-                        );
-                    }
-                    let datagram = encode_ip_datagram(&packet[..length]);
-                    match upstream_conn.send_datagram(datagram) {
-                        Ok(()) => {}
-                        Err(quinn::SendDatagramError::TooLarge) => {
-                            // One IP packet does not fit the current path MTU.
-                            // A real link drops that packet and keeps going;
-                            // the old unconditional `break` killed every
-                            // fronted tunnel on its first large packet.
-                            static SEND_DROPS: std::sync::atomic::AtomicU64 =
-                                std::sync::atomic::AtomicU64::new(0);
-                            let drops = SEND_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
-                            if drops <= 3 || drops.is_multiple_of(1000) {
-                                tracing::warn!(drops, "masque h3 dropped an oversized IP datagram");
-                            }
-                            continue;
-                        }
-                        Err(error) => {
-                            // UnsupportedByPeer / Disabled / ConnectionLost
-                            // mean no IP packet can ever be carried again.
-                            tracing::warn!(
-                                %error,
-                                "masque h3 datagram transport failed; stopping tunnel"
-                            );
-                            break;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!("masque packet device read failed: {error}");
-                    break;
-                }
-            }
-        }
-        let _ = upstream_shutdown.send(true);
-    });
+    let device = TunnelDevice::create(backend, tun_name, preferred, effective_mtu, slot)?;
 
-    // Endpoint -> TUN. QUIC DATAGRAMs arrive whole, so unlike the HTTP/2
-    // carrier there is no stream buffer and no flow control to release.
-    let downstream_tun = device.clone();
-    let downstream_conn = connection.clone();
-    let downstream_alive = LivenessGuard::new(Arc::clone(&alive));
-    let downstream_shutdown = shutdown.clone();
-    let mut downstream_signal = shutdown_signal.clone();
-    let downstream_label = tun_label.clone();
+    // One owner for every handle whose drop would tear the carrier down. The
+    // first branch to finish ends the tunnel; the rest are cancelled with it.
+    let owner_alive = Arc::clone(&alive);
+    let mut owner_signal = shutdown_signal;
+    let owner_device = device.clone();
+    let owner_conn = connection.clone();
+    let owner_label = tun_name.to_string();
     tokio::spawn(async move {
-        let _alive = downstream_alive;
-        let mut packets = 0usize;
-        loop {
-            let next = downstream_conn.read_datagram();
-            tokio::pin!(next);
-            let datagram = tokio::select! {
-                result = &mut next => result,
-                _ = downstream_signal.changed() => break,
-            };
-            let datagram = match datagram {
-                Ok(datagram) => datagram,
-                Err(error) => {
-                    tracing::debug!("masque h3 datagram read failed: {error}");
-                    break;
-                }
-            };
-            let Some(packet) = decode_ip_datagram(datagram) else {
-                continue;
-            };
-            packets += 1;
-            if packets == 1 {
-                tracing::debug!(
-                    "masque: first packet from {downstream_label}: {} bytes (h3)",
-                    packet.len()
-                );
-            }
-            if let Err(error) = downstream_tun.send_packet(&packet).await {
-                tracing::debug!("masque packet device write failed: {error}");
-                let _ = downstream_shutdown.send(true);
-                return;
-            }
-        }
-        let _ = downstream_shutdown.send(true);
-    });
-
-    // The HTTP/3 driver, the QUIC endpoint, the request handle and the CONNECT
-    // stream all have to outlive the tunnel: dropping the endpoint closes the
-    // connection, and dropping the CONNECT stream resets the tunnel. Park them
-    // in one task that also runs the driver to completion.
-    let park_alive = Arc::clone(&alive);
-    let park_shutdown = shutdown.clone();
-    let mut park_signal = shutdown_signal.clone();
-    tokio::spawn(async move {
+        let _guard = LivenessGuard::new(owner_alive);
         let _endpoint = quinn_endpoint;
-        // Dropping the packet endpoint stops the adapter workers that move
-        // QUIC datagrams through the detour; it has to outlive the tunnel.
         let _packet_endpoint = packet_endpoint;
         let _sender = sender;
-        let _request_stream = request_stream;
-        let driver_closed = async {
-            let error = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-            tracing::debug!("masque h3 connection closed: {error}");
+        let mut request_stream = request_stream;
+        let mut driver = driver;
+
+        let upstream = upstream_loop(&owner_device, &owner_conn, effective_mtu, &owner_label);
+        let downstream = downstream_loop(&owner_device, &owner_conn, &owner_label);
+        let driver_closed = driver.wait_idle();
+        let connect_drained = async {
+            // Draining the CONNECT stream releases HTTP/3 flow control and
+            // notices a stream reset. An EOF is *not* a tunnel teardown:
+            // WARP carries IP packets in QUIC DATAGRAMs, a channel independent
+            // of this stream, and an edge may FIN its send half after the 200.
+            // Only a reset/error ends the carrier; after EOF we simply keep
+            // the handle alive and let QUIC closure or shutdown decide.
+            loop {
+                match request_stream.recv_data().await {
+                    Ok(Some(_)) => continue,
+                    Err(_) => break,
+                    Ok(None) => std::future::pending::<()>().await,
+                }
+            }
         };
+        let quic_closed = owner_conn.closed();
+        tokio::pin!(
+            upstream,
+            downstream,
+            driver_closed,
+            connect_drained,
+            quic_closed
+        );
+
         tokio::select! {
-            _ = driver_closed => {}
-            _ = park_signal.changed() => {}
+            _ = &mut upstream => tracing::debug!("masque h3 upstream on {owner_label} ended"),
+            _ = &mut downstream => tracing::debug!("masque h3 downstream on {owner_label} ended"),
+            error = &mut driver_closed => {
+                tracing::debug!("masque h3 driver on {owner_label} closed: {error:?}");
+            }
+            _ = &mut connect_drained => {
+                tracing::debug!("masque h3 CONNECT stream on {owner_label} ended");
+            }
+            error = &mut quic_closed => {
+                tracing::debug!("masque h3 QUIC connection on {owner_label} closed: {error:?}");
+            }
+            _ = owner_signal.changed() => {
+                tracing::debug!("masque h3 carrier on {owner_label} shut down");
+            }
         }
-        park_alive.store(false, Ordering::Relaxed);
-        let _ = park_shutdown.send(true);
+        // Dropping this task (including via the LivenessGuard) is the single
+        // teardown path: every parked handle is released here, and the guard
+        // clears `alive`. No second task needs a shutdown broadcast.
     });
 
     Ok(MasqueTunnel::new(
@@ -312,12 +340,81 @@ pub async fn open_h3(
     ))
 }
 
-/// Assemble the QUIC TLS config WARP expects: ALPN `h3`, the device client
-/// certificate, and a public-key pin instead of PKI verification.
+/// The largest IP MTU that fits the QUIC DATAGRAM capacity after the two
+/// identifier bytes, capped by the configured MTU. `None` means the path
+/// cannot carry an IPv6-minimum packet and the tunnel must not be built.
+fn negotiated_mtu(configured: u32, capacity: usize) -> Option<u32> {
+    let usable = (configured as usize).min(capacity.saturating_sub(DATAGRAM_PREFIX_LEN));
+    (usable >= MIN_IP_MTU).then_some(usable as u32)
+}
+
+/// TUN -> endpoint. Each IP packet becomes one QUIC DATAGRAM, submitted with
+/// back pressure so a slow link slows the packet device instead of discarding
+/// the packets queued ahead of it.
+async fn upstream_loop(
+    device: &TunnelDevice,
+    connection: &quinn::Connection,
+    mtu: u32,
+    label: &str,
+) {
+    let mut packet = vec![0u8; mtu as usize];
+    loop {
+        let length = match device.recv_packet(&mut packet).await {
+            Ok(0) => return,
+            Ok(length) => length,
+            Err(error) => {
+                tracing::debug!("masque h3 packet read on {label} failed: {error}");
+                return;
+            }
+        };
+        let datagram = encode_ip_datagram(&packet[..length]);
+        if let Err(error) = send_datagram(connection, datagram).await {
+            tracing::warn!("masque h3 upstream on {label} stopped: {error}");
+            return;
+        }
+    }
+}
+
+/// Submit one DATAGRAM, waiting for buffer space rather than letting quinn
+/// drop older packets. Every failure is terminal and reported: a carrier that
+/// keeps losing full packets is worse than one that is torn down and rebuilt.
+/// Path MTU discovery is disabled, so a `TooLarge` cannot recover on its own.
+async fn send_datagram(connection: &quinn::Connection, datagram: Bytes) -> anyhow::Result<()> {
+    match connection.send_datagram_wait(datagram).await {
+        Ok(()) => Ok(()),
+        Err(SendDatagramError::TooLarge) => anyhow::bail!(
+            "QUIC DATAGRAM cannot carry a full IP packet; \
+             the negotiated tunnel MTU no longer fits the path"
+        ),
+        Err(error) => anyhow::bail!("QUIC DATAGRAM transport failed: {error}"),
+    }
+}
+
+/// Endpoint -> TUN. QUIC DATAGRAMs arrive whole, so unlike the HTTP/2
+/// carrier there is no stream buffer and no flow control to release.
+async fn downstream_loop(device: &TunnelDevice, connection: &quinn::Connection, label: &str) {
+    loop {
+        let datagram = match connection.read_datagram().await {
+            Ok(datagram) => datagram,
+            Err(error) => {
+                tracing::debug!("masque h3 datagram read on {label} failed: {error}");
+                return;
+            }
+        };
+        let Some(packet) = decode_ip_datagram(datagram) else {
+            continue;
+        };
+        if let Err(error) = device.send_packet(&packet).await {
+            tracing::debug!("masque h3 packet write on {label} failed: {error}");
+            return;
+        }
+    }
+}
+
 /// A QUIC connection to one WARP endpoint, plus the endpoint owners that
-/// must outlive the tunnel built on it: dropping the quinn endpoint closes
-/// the connection, and dropping the packet endpoint stops the adapter
-/// workers that move datagrams through the detour.
+/// must outlive the tunnel built on it: dropping the quinn endpoint closes the
+/// connection, and dropping the packet endpoint stops the adapter workers
+/// that move datagrams through the detour.
 struct EstablishedQuic {
     connection: quinn::Connection,
     endpoint: quinn::Endpoint,
@@ -378,7 +475,7 @@ async fn quic_connection_to(
     carrier: Option<uuid::Uuid>,
     ctx: &crate::proxy::detour::DetourDialCtx,
 ) -> anyhow::Result<EstablishedQuic> {
-    let client = build_client_config(node, detour.is_some())?;
+    let client = build_client_config(node)?;
     // A detour cannot give us a real UDP socket, but it can give us a framed
     // UDP transport pinned to the WARP endpoint.
     // `packet_transport_endpoint_with_mtu` adapts that into a quinn
@@ -460,7 +557,18 @@ async fn quic_connection_to(
     }
 }
 
-fn build_client_config(node: &Node, fronted: bool) -> anyhow::Result<ClientConfig> {
+/// Assemble the QUIC TLS config WARP expects: ALPN `h3`, the device client
+/// certificate, and a public-key pin instead of PKI verification.
+///
+/// The path MTU is pinned to [`MAX_UDP_PAYLOAD_SIZE`] on every route, direct
+/// and fronted alike, and path MTU discovery is disabled. connect-ip carries
+/// whole 1280-byte IP packets in single DATAGRAMs; with quinn's 1200-byte
+/// default the path only becomes usable after a probe loop that needs several
+/// RTTs and backs off for a minute after a black hole. That is why a fast
+/// link worked while a slow one timed out, and why the old code had to pin
+/// the MTU on fronted tunnels only. A detour additionally cannot run path MTU
+/// discovery through its abstract socket.
+fn build_client_config(node: &Node) -> anyhow::Result<ClientConfig> {
     let config = node
         .masque()
         .ok_or_else(|| anyhow::anyhow!("masque node {} has no masque config", node.name))?;
@@ -503,20 +611,15 @@ fn build_client_config(node: &Node, fronted: bool) -> anyhow::Result<ClientConfi
     })?;
     let mut client = ClientConfig::new(Arc::new(crypto));
     let mut transport = TransportConfig::default();
-    transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_SIZE));
+    transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_SIZE));
+    transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_SIZE);
     transport.max_concurrent_uni_streams(VarInt::from_u32(3));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    if fronted {
-        // A detour carries whole UDP datagrams inside the front node's stream
-        // transport (TCP segments the stream, so 1452-byte datagrams arrive
-        // intact), but quinn cannot run path MTU discovery through an
-        // abstract socket: it stays at the 1200-byte initial MTU and rejects
-        // every 1280-byte TUN IP packet as "datagram too large". That killed
-        // the tunnel right after CONNECT-IP answered 200 OK. Pin the send MTU
-        // to the same cap the endpoint advertises instead of probing for it.
-        transport.initial_mtu(MAX_UDP_PAYLOAD_SIZE);
-        transport.mtu_discovery_config(None);
-    }
+    // WARP endpoints answer handshakes with flights above 1280 bytes, so the
+    // cap is known to be usable on the paths we dial. A detour additionally
+    // cannot run path MTU discovery through its abstract socket.
+    transport.initial_mtu(MAX_UDP_PAYLOAD_SIZE);
+    transport.mtu_discovery_config(None);
     client.transport_config(Arc::new(transport));
     Ok(client)
 }
@@ -524,11 +627,13 @@ fn build_client_config(node: &Node, fronted: bool) -> anyhow::Result<ClientConfi
 /// Wrap an IP packet in an HTTP/3 DATAGRAM payload:
 /// `varint(Quarter Stream ID) || varint(Context ID = 0) || IP packet`.
 fn encode_ip_datagram(packet: &[u8]) -> Bytes {
-    let mut buf = BytesMut::with_capacity(packet.len() + 4);
+    let mut buf = BytesMut::with_capacity(packet.len() + DATAGRAM_PREFIX_LEN);
     put_varint(&mut buf, CONNECT_FLOW_ID);
     put_varint(&mut buf, IP_CONTEXT_ID);
     buf.extend_from_slice(packet);
-    buf.freeze()
+    let encoded = buf.freeze();
+    debug_assert_eq!(encoded.len() - packet.len(), DATAGRAM_PREFIX_LEN);
+    encoded
 }
 
 /// Unwrap one HTTP/3 DATAGRAM, checking both identifiers before handing the
@@ -607,5 +712,31 @@ mod tests {
     fn warps_protocol_value_is_cf_connect_ip() {
         assert_eq!(WARP_PROTOCOL.as_str(), "cf-connect-ip");
         assert_ne!(WARP_PROTOCOL.as_str(), "connect-ip");
+    }
+
+    #[test]
+    fn mtu_is_capped_by_datagram_capacity() {
+        assert_eq!(negotiated_mtu(1280, 1400), Some(1280));
+        assert_eq!(negotiated_mtu(1400, 1300), Some(1298));
+        // One byte short of carrying an IPv6-minimum packet.
+        assert_eq!(negotiated_mtu(1280, 1281), None);
+        assert_eq!(negotiated_mtu(1280, 1200), None);
+        assert_eq!(negotiated_mtu(1280, 0), None);
+    }
+
+    #[test]
+    fn negotiated_mtu_fits_one_datagram() {
+        let capacity = 1400usize;
+        let mtu = negotiated_mtu(1280, capacity).unwrap() as usize;
+        assert!(mtu + DATAGRAM_PREFIX_LEN <= capacity);
+        // A full-size packet really does encode within that capacity.
+        assert_eq!(encode_ip_datagram(&vec![0u8; mtu]).len(), mtu + DATAGRAM_PREFIX_LEN);
+    }
+
+    #[test]
+    fn send_buffer_absorbs_a_burst_without_building_latency() {
+        assert!(DATAGRAM_SEND_BUFFER_SIZE > MIN_IP_MTU + DATAGRAM_PREFIX_LEN);
+        assert!(DATAGRAM_SEND_BUFFER_SIZE < DATAGRAM_RECV_BUFFER_SIZE);
+        assert_eq!(MAX_UDP_PAYLOAD_SIZE, crate::quic::FRONTED_UDP_PAYLOAD_SIZE);
     }
 }
