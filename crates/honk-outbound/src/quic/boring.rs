@@ -584,6 +584,16 @@ fn pin_endpoint_public_key(
     }
 }
 
+/// `HONK_QUIC_PQ=1` restores the hybrid post-quantum key share for peers
+/// that require it. Default off: the hybrid share pushes ClientHello past
+/// one Initial datagram, and paths that drop the tail of the resulting
+/// two-packet first flight stall the handshake with no reply at all.
+fn post_quantum_key_share() -> bool {
+    std::env::var("HONK_QUIC_PQ")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 impl BoringQuicClientConfig {
     /// Build the config from [`BoringQuicOptions`].
     pub fn new(options: BoringQuicOptions) -> anyhow::Result<Self> {
@@ -635,6 +645,19 @@ impl BoringQuicClientConfig {
             builder.set_verify_cert_store(crate::tls::root_store()?)?;
         }
         crate::tls::apply_fingerprint_ctx(&mut builder, fingerprint)?;
+        // Plain and Chromium fingerprints both lead with the X25519MLKEM768
+        // hybrid share (BoringSSL default / CHROME_CURVES, 1216 bytes):
+        // ClientHello reaches ~1.5 KB, over one 1200-byte Initial, so quinn
+        // splits the first flight into two datagrams — and paths that drop
+        // the tail of that two-packet burst leave the server with half a
+        // ClientHello and no reply. Offer only X25519 and P-256 so the whole
+        // ClientHello fits one datagram. Other fingerprints already omit
+        // MLKEM. `HONK_QUIC_PQ=1` restores the hybrid share.
+        let single_datagram =
+            matches!(fingerprint, TlsFingerprint::Plain) || fingerprint.is_chromium();
+        if single_datagram && !post_quantum_key_share() {
+            builder.set_curves_list(crate::tls::QUIC_SINGLE_DATAGRAM_CURVES)?;
+        }
         // Client-side TLS 1.3 session ticket cache: a repeat connection to
         // the same server can resume (and offer 0-RTT early data when the
         // server accepts it). BoringSSL has no implicit internal cache —
@@ -720,10 +743,12 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
 
         if self.fingerprint.is_chromium() {
             ssl.set_permute_extensions(true);
-            crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint)
+            // QUIC only: the MLKEM hybrid share is gated on HONK_QUIC_PQ
+            // (see the curves override in `new`). TCP keeps it unconditionally.
+            crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint, post_quantum_key_share())
                 .expect("SSL_set1_client_key_shares");
         } else if self.fingerprint != crate::tls::TlsFingerprint::Plain {
-            crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint)
+            crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint, false)
                 .expect("SSL_set1_client_key_shares");
         }
         match &self.ech_config_list {
