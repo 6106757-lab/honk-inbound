@@ -528,48 +528,6 @@ async fn ech_over_quic_fails_closed_without_server_support() {
     );
 }
 
-/// Plain-fingerprint ClientHello must fit one QUIC Initial datagram.
-/// BoringSSL's default leads with the X25519MLKEM768 hybrid share (1216
-/// bytes), pushing ClientHello to ~1493 bytes so quinn splits the first
-/// flight into two datagrams — and paths that drop the tail of that
-/// two-packet micro-burst leave the server with half a ClientHello and
-/// no reply at all.
-#[test]
-fn plain_client_hello_fits_one_initial_datagram() {
-    assert_client_hello_fits_one_datagram(TlsFingerprint::Plain);
-}
-
-/// Same bound for the Chrome fingerprint: hy2 nodes with `fp=chrome` hit
-/// the same two-packet first flight (CHROME_CURVES leads with the hybrid
-/// share and the key shares offer it explicitly). The extension order,
-/// GREASE, ciphers and ALPN stay Chrome; only the key-share set shrinks,
-/// and `HONK_QUIC_PQ=1` restores the hybrid.
-#[test]
-fn chrome_client_hello_fits_one_initial_datagram() {
-    assert_client_hello_fits_one_datagram(TlsFingerprint::Chrome);
-}
-
-fn assert_client_hello_fits_one_datagram(fingerprint: TlsFingerprint) {
-    let params = client_transport_params();
-    let config = Arc::new(
-        BoringQuicClientConfig::new(BoringQuicOptions {
-            alpn_wire: b"\x02h3".to_vec(),
-            skip_cert_verify: true,
-            fingerprint,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let mut session = crypto::ClientConfig::start_session(config, 1, "localhost", &params).unwrap();
-    let mut buf = Vec::new();
-    session.write_handshake(&mut buf);
-    assert!(
-        buf.len() <= 1100,
-        "{fingerprint:?} ClientHello is {} bytes, over the 1100-byte single-datagram budget",
-        buf.len()
-    );
-}
-
 /// RFC 9001 Appendix A.1 test vectors for initial-secret derivation.
 #[test]
 fn rfc9001_a1_initial_key_vectors() {
@@ -770,39 +728,3 @@ fn cross_impl_initial_keys_match_rustls() {
 }
 
 use base64::Engine as _;
-
-/// Minimal valid client transport parameters: `TransportParameters::read`
-/// of an empty buffer yields all-defaults, and `write` omits defaults, so
-/// BoringSSL receives an empty list and rejects the handshake as
-/// misconfigured. Advertise real flow-control limits instead.
-fn client_transport_params() -> TransportParameters {
-    fn varint(n: u64) -> Vec<u8> {
-        if n < 64 {
-            vec![n as u8]
-        } else if n < 16384 {
-            vec![0x40 | (n >> 8) as u8, n as u8]
-        } else {
-            vec![
-                0x80 | (n >> 24) as u8,
-                (n >> 16) as u8,
-                (n >> 8) as u8,
-                n as u8,
-            ]
-        }
-    }
-    fn param(buf: &mut Vec<u8>, id: u64, value: &[u8]) {
-        buf.extend(varint(id));
-        buf.extend(varint(value.len() as u64));
-        buf.extend_from_slice(value);
-    }
-    let mut buf = Vec::new();
-    param(&mut buf, 0x03, &varint(1200)); // max_udp_payload_size
-    param(&mut buf, 0x04, &varint(1 << 20)); // initial_max_data
-    param(&mut buf, 0x05, &varint(1 << 18)); // initial_max_stream_data_bidi_local
-    param(&mut buf, 0x06, &varint(1 << 18)); // initial_max_stream_data_bidi_remote
-    param(&mut buf, 0x07, &varint(1 << 18)); // initial_max_stream_data_uni
-    param(&mut buf, 0x08, &varint(100)); // initial_max_streams_bidi
-    param(&mut buf, 0x09, &varint(100)); // initial_max_streams_uni
-    param(&mut buf, 0x0f, &[1, 2, 3, 4, 5, 6, 7, 8]); // initial_source_connection_id
-    TransportParameters::read(Side::Client, &mut &buf[..]).unwrap()
-}

@@ -137,13 +137,6 @@ pub(crate) const CHROME_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha
      rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
 // Chrome 131+: MLKEM hybrid first. Requires boring's `mlkem` feature.
 pub(crate) const CHROME_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384";
-/// QUIC Initial datagram curves: a ClientHello offering only X25519 and
-/// P-256 fits in one 1200-byte Initial. BoringSSL's default adds the
-/// X25519MLKEM768 hybrid share (1216 bytes), pushing ClientHello to ~1493
-/// bytes so quinn splits the first flight into two datagrams — and paths
-/// that drop the tail of a two-packet micro-burst leave the server with
-/// half a ClientHello and no reply at all.
-pub(crate) const QUIC_SINGLE_DATAGRAM_CURVES: &str = "X25519:P-256";
 pub(crate) const CHROME_ALPN_WIRE: &[u8] = b"\x02h2\x08http/1.1";
 const HTTP11_ALPN_WIRE: &[u8] = b"\x08http/1.1";
 
@@ -288,12 +281,12 @@ impl TlsConnector {
         let mut cfg = self.connector.configure()?;
         if self.fingerprint.is_chromium() {
             cfg.set_permute_extensions(true);
-            set_key_shares_ssl_ref(&cfg, self.fingerprint, true)?;
+            set_key_shares_ssl_ref(&cfg, self.fingerprint)?;
             if self.alps {
                 add_chrome_alps(&mut cfg)?;
             }
         } else if self.fingerprint != TlsFingerprint::Plain {
-            set_key_shares_ssl_ref(&cfg, self.fingerprint, false)?;
+            set_key_shares_ssl_ref(&cfg, self.fingerprint)?;
         }
         match ech {
             Some(list) => cfg.set_ech_config_list(&list)?,
@@ -350,21 +343,17 @@ impl TlsConnector {
 /// Chrome sends X25519MLKEM768 and X25519 key shares, in that order.
 /// BoringSSL exposes this only through FFI.
 pub(crate) fn set_chrome_key_shares_ssl_ref(ssl: &boring::ssl::SslRef) -> anyhow::Result<()> {
-    set_key_shares_ssl_ref(ssl, TlsFingerprint::Chrome, true)
+    set_key_shares_ssl_ref(ssl, TlsFingerprint::Chrome)
 }
 
 /// Set the per-SSL client key shares for a fingerprint: Chromium profiles
-/// send the MLKEM hybrid first, then X25519, when `include_mlkem` is set;
-/// all others send X25519 only. BoringSSL exposes this only through FFI.
-/// TCP callers keep the hybrid (REALITY servers require it first); QUIC
-/// callers gate it on `HONK_QUIC_PQ` because the 1216-byte hybrid share
-/// pushes ClientHello past one 1200-byte Initial datagram.
+/// send the MLKEM hybrid first, then X25519; all others send X25519 only.
+/// BoringSSL exposes this only through FFI.
 pub(crate) fn set_key_shares_ssl_ref(
     ssl: &boring::ssl::SslRef,
     fingerprint: TlsFingerprint,
-    include_mlkem: bool,
 ) -> anyhow::Result<()> {
-    let shares: &[u16] = if fingerprint.is_chromium() && include_mlkem {
+    let shares: &[u16] = if fingerprint.is_chromium() {
         &[SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519]
     } else {
         &[SSL_GROUP_X25519]
