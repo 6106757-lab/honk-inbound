@@ -9,8 +9,10 @@ cd "$work"
 create_set() {
   local prefix=$1
   mkdir dist
-  for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-    printf 'artifact\n' > "dist/honk-core-$prefix-$target-full.tar.gz"
+  for kernel in 6.6 6.12; do
+    for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+      printf 'artifact\n' > "dist/honk-core-$prefix-$kernel-$target-full.tar.gz"
+    done
   done
 }
 
@@ -24,23 +26,26 @@ expect_rejection() {
   fi
 }
 
-# Debug builds and formal tags share the two-archive set; only the name prefix differs.
+# Debug builds and formal tags share the four-archive set; only the name prefix differs.
 for prefix in debug v0.1.0-rc.1; do
   create_set "$prefix"
   bash "$ci_dir/check-release-artifacts.sh" "$prefix"
 
-  artifact=dist/honk-core-$prefix-aarch64-unknown-linux-musl-full.tar.gz
-  mv "$artifact" saved.tar.gz
-  expect_rejection "$prefix"
-  mv saved.tar.gz "$artifact"
-  bash "$ci_dir/check-release-artifacts.sh" "$prefix"
+  for kernel in 6.6 6.12; do
+    artifact=dist/honk-core-$prefix-$kernel-aarch64-unknown-linux-musl-full.tar.gz
+    mv "$artifact" saved.tar.gz
+    expect_rejection "$prefix"
+    mv saved.tar.gz "$artifact"
+    bash "$ci_dir/check-release-artifacts.sh" "$prefix"
 
-  artifact=dist/honk-core-$prefix-x86_64-unknown-linux-musl-full.tar.gz
-  mv "$artifact" saved.tar.gz
-  expect_rejection "$prefix"
-  mv saved.tar.gz "$artifact"
-  bash "$ci_dir/check-release-artifacts.sh" "$prefix"
+    artifact=dist/honk-core-$prefix-$kernel-x86_64-unknown-linux-musl-full.tar.gz
+    mv "$artifact" saved.tar.gz
+    expect_rejection "$prefix"
+    mv saved.tar.gz "$artifact"
+    bash "$ci_dir/check-release-artifacts.sh" "$prefix"
+  done
 
+  artifact=dist/honk-core-$prefix-6.6-x86_64-unknown-linux-musl-full.tar.gz
   : > "$artifact"
   expect_rejection "$prefix"
   rm "$artifact"

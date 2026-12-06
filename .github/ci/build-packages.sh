@@ -15,8 +15,9 @@ details='Reads dae configuration and proxies the traffic of a Linux host or gate
 through eBPF programs attached to its interfaces. This build embeds the doona
 web UI and serves both the Clash API and the native API.'
 
+for kernel in 6.6 6.12; do
 for arch in x86_64 aarch64; do
-  name="honk-core-$tag-$arch-unknown-linux-musl-full"
+  name="honk-core-$tag-$kernel-$arch-unknown-linux-musl-full"
   tar -xzf "$dist/$name.tar.gz" -C "$work"
   cp "$repo"/install/{honk-core.service,copyright,package-after-install.sh,package-before-remove.sh,package-after-remove.sh} "$repo/config.dae" "$work/$name/"
   config="$work/$name/nfpm.yaml"
@@ -47,6 +48,7 @@ for arch in x86_64 aarch64; do
   changes:
     - note: See https://github.com/daeuniverse/honk/releases/tag/${tag}
 YAML
-    (cd "$work/$name" && nfpm package --config "$config" --packager "$packager" --target "$dist/honk-core-$tag-$arch.$target")
+    (cd "$work/$name" && nfpm package --config "$config" --packager "$packager" --target "$dist/honk-core-$tag-$kernel-$arch.$target")
   done
+done
 done

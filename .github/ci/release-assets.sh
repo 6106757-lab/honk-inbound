@@ -28,8 +28,13 @@ for path in "$dist"/*.tar.gz; do
     clash-api) api=clashapi api_rank=2 ;;
     native-api) api=nativeapi api_rank=3 ;;
   esac
-  # Sort key first (arch, libc, API, allocator), stripped before printing.
-  rows+=("$arch $libc $api_rank $alloc_rank"$'\t'"| \`$file\` | \`$alloc-$api-$arch-$libc\` |")
+  # The kernel line rides in the file name (honk-core-<tag>-<kernel>-<arch>-...);
+  # it is part of the label so the two lines never share one.
+  kernel=""
+  [[ $file == *-6.6-* ]] && kernel="6.6"
+  [[ $file == *-6.12-* ]] && kernel="6.12"
+  # Sort key first (kernel, arch, libc, API, allocator), stripped before printing.
+  rows+=("$kernel $arch $libc $api_rank $alloc_rank"$'\t'"| \`$file\` | \`$alloc-$api-$arch-$libc${kernel:+-$kernel}\` |")
 done
 
 # Formal releases also carry distribution packages of the static musl full build.
@@ -45,7 +50,10 @@ for path in "$dist"/*.deb "$dist"/*.rpm "$dist"/*.pkg.tar.zst; do
     rpm) kind='Fedora and RHEL' ;;
     *) kind='Arch Linux' ;;
   esac
-  others+=("| \`$file\` | $kind package of \`jemalloc-fullapi-${BASH_REMATCH[1]}-musl\` |")
+  kernel=""
+  [[ $file == *-6.6-* ]] && kernel="6.6"
+  [[ $file == *-6.12-* ]] && kernel="6.12"
+  others+=("| \`$file\` | $kind package of \`jemalloc-fullapi-${BASH_REMATCH[1]}-musl${kernel:+-$kernel}\` |")
 done
 
 if (( ${#rows[@]} == 0 )); then

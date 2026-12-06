@@ -12,7 +12,10 @@ check() {
   fi
 }
 
-# This fork ships the static musl full build only, for both gateway architectures.
-for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-  check "dist/honk-core-$prefix-$target-full.tar.gz"
+# This fork ships the static musl full build only, for both gateway architectures
+# and both kernel lines (6.6 and 6.12); one tag publishes all four archives.
+for kernel in 6.6 6.12; do
+  for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    check "dist/honk-core-$prefix-$kernel-$target-full.tar.gz"
+  done
 done

@@ -86,19 +86,25 @@ jobs:
       - run: cargo test --workspace --no-fail-fast
 
   build:
-    name: build ${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}
+    name: build ${{ matrix.kernel }} ${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {target: x86_64-unknown-linux-musl, suffix: "", variant: full, name_suffix: "-full"}
-          - {target: aarch64-unknown-linux-musl, suffix: "", variant: full, name_suffix: "-full"}
+          - {target: x86_64-unknown-linux-musl, suffix: "", variant: full, name_suffix: "-full", kernel: "6.6"}
+          - {target: aarch64-unknown-linux-musl, suffix: "", variant: full, name_suffix: "-full", kernel: "6.6"}
+          - {target: x86_64-unknown-linux-musl, suffix: "", variant: full, name_suffix: "-full", kernel: "6.12"}
+          - {target: aarch64-unknown-linux-musl, suffix: "", variant: full, name_suffix: "-full", kernel: "6.12"}
     steps:
+      # The tag is cut from 6.6-rc, so a 6.6 build checks out the tag itself
+      # while a 6.12 build checks out the 6.12-rc tip; one run publishes both
+      # kernel lines into the same release instead of uploading 6.12 by hand.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ matrix.kernel == '6.12' && '6.12-rc' || github.ref }}
 
       # Manual runs can select a branch whose name contains '/', which cannot
       # appear in an asset path. Tags keep the existing debug/v* spelling.
@@ -110,7 +116,7 @@ jobs:
           else
             prefix=${GITHUB_REF_NAME//\//-}
           fi
-          echo "ARTIFACT_NAME=honk-core-$prefix-${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}" >> "$GITHUB_ENV"
+          echo "ARTIFACT_NAME=honk-core-$prefix-${{ matrix.kernel }}-${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}" >> "$GITHUB_ENV"
 
       - name: Read Rust toolchains
         id: toolchain
@@ -132,7 +138,7 @@ jobs:
           components: rust-src, llvm-tools
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}
+          key: ${{ matrix.kernel }}-${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}
           cache-on-failure: true
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           workspaces: |
@@ -274,7 +280,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: honk-core-${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}
+          name: honk-core-${{ matrix.kernel }}-${{ matrix.target }}${{ matrix.suffix }}${{ matrix.name_suffix }}
           path: ${{ env.ARTIFACT_NAME }}.tar.gz
           retention-days: 30
 
