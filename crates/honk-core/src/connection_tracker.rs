@@ -49,6 +49,14 @@ impl CloseSignal {
         matches!(*self.0.borrow(), ClosePhase::Closed | ClosePhase::Failed)
     }
 
+    /// True once a close has been requested, even if the owner has not
+    /// finished retiring yet. The dial race uses this to tell an
+    /// interrupted dial (skip the retry, nobody is waiting for the
+    /// replacement) from an ordinary failed dial.
+    pub(crate) fn close_requested(&self) -> bool {
+        *self.0.borrow() != ClosePhase::Active
+    }
+
     fn claim(&self) -> bool {
         self.0.send_if_modified(|phase| {
             if *phase != ClosePhase::Active {

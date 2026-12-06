@@ -25,7 +25,7 @@ use score::{
 };
 #[cfg(feature = "native-api")]
 use terminal::TcpTerminal;
-use terminal::{wait_for_close, write_sniff_prefix};
+use terminal::{close_requested, wait_for_close, write_sniff_prefix};
 
 struct TcpDnsRoute {
     decision: super::routing::RoutingDecision,
@@ -491,6 +491,7 @@ impl ControlPlaneHandle {
                         health_ipver,
                         &score_feedback,
                         cold_urltest,
+                        close.as_ref(),
                         #[cfg(feature = "native-api")]
                         &selection_chains,
                         #[cfg(feature = "native-api")]
@@ -517,6 +518,18 @@ impl ControlPlaneHandle {
                         return Err(error);
                     }
                     Ok(None) => {
+                        // A close requested mid-dial must not trigger a
+                        // retry: nobody is waiting for the replacement
+                        // connection anymore. Returning Ok here retires the
+                        // flow as Closed, not Failed.
+                        if close_requested(close.as_ref()) {
+                            drop(outbound_guard);
+                            #[cfg(feature = "native-api")]
+                            {
+                                terminal = Some(TcpTerminal::IntentionalRetirement);
+                            }
+                            return Ok(());
+                        }
                         let mut retried = None;
                         if selection_mode == SelectionPlanMode::Authoritative
                             && candidates.len() == 1
@@ -596,6 +609,7 @@ impl ControlPlaneHandle {
                                         retry_health_ipver,
                                         &retry_feedback,
                                         false,
+                                        close.as_ref(),
                                         #[cfg(feature = "native-api")]
                                         &retry_chains,
                                         #[cfg(feature = "native-api")]
@@ -624,14 +638,15 @@ impl ControlPlaneHandle {
                                 drop(outbound_guard);
                                 #[cfg(feature = "native-api")]
                                 if terminal.is_none() {
-                                    terminal = Some(
-                                        if outbound_name == "block" || only_block_nodes(&candidates)
-                                        {
-                                            TcpTerminal::PolicyBlock
-                                        } else {
-                                            TcpTerminal::DialFailed
-                                        },
-                                    );
+                                    terminal = Some(if close_requested(close.as_ref()) {
+                                        TcpTerminal::IntentionalRetirement
+                                    } else if outbound_name == "block"
+                                        || only_block_nodes(&candidates)
+                                    {
+                                        TcpTerminal::PolicyBlock
+                                    } else {
+                                        TcpTerminal::DialFailed
+                                    });
                                 }
                                 return Ok(());
                             }
