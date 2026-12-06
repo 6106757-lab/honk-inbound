@@ -6,7 +6,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
-## [0.2.3] - 2026-12-06
+## [0.2.3-rc.1] - 2026-12-06
 
 ### Fixed
 
@@ -357,8 +357,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3...HEAD
-[0.2.3]: https://github.com/daeuniverse/honk/compare/v0.2.2...v0.2.3
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...HEAD
+[0.2.3-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.2...v0.2.3-rc.1
 [0.2.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.2
 [0.2.2-rc.5]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.4...v0.2.2-rc.5
 [0.2.2-rc.4]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.3...v0.2.2-rc.4
