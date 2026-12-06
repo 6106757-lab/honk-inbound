@@ -344,7 +344,7 @@ fn register_session(
         action: CloseAction::Inbound {
             cancel: Arc::clone(cancel),
         },
-        groups: Vec::new(),
+        groups: parking_lot::RwLock::new(Vec::new()),
     };
     let id = handle.connection_tracker.register_owned(
         ConnectionEntry {
