@@ -823,6 +823,11 @@ fn build_client_config(node: &Node, fronted: bool) -> anyhow::Result<ClientConfi
     })?;
     let mut client = ClientConfig::new(Arc::new(crypto));
     let mut transport = TransportConfig::default();
+    // Quinn defaults to Cubic; MASQUE rides lossy cellular paths where
+    // Cubic's loss-driven backoff stalls the tunnel, so run BBR like
+    // Hysteria2 does (same `congestion_factory`, same `HONK_QUIC_BBR`
+    // variant switch).
+    transport.congestion_controller_factory(crate::quic::congestion_factory(Some("bbr")));
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_SIZE));
     transport.max_concurrent_uni_streams(VarInt::from_u32(3));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
@@ -1233,6 +1238,82 @@ mod tests {
             .await
             .expect("shuttle did not stop after shutdown while blocked in send_datagram_wait")
             .unwrap();
+    }
+
+    /// A MASQUE node with a fresh P-256 device key, for tests that build a
+    /// real client config. No endpoint public key, so the client skips
+    /// certificate verification and any test server certificate is accepted.
+    fn masque_node_with_new_key() -> Node {
+        use base64::Engine;
+        let group =
+            boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let key = boring::ec::EcKey::generate(&group).unwrap();
+        let pkey = PKey::from_ec_key(key).unwrap();
+        let private_key =
+            base64::engine::general_purpose::STANDARD.encode(pkey.private_key_to_der().unwrap());
+        Node {
+            name: "masque-bbr".into(),
+            outbound: honk_config::node::OutboundConfig::Masque(honk_config::node::MasqueConfig {
+                private_key: Some(private_key),
+                ..Default::default()
+            }),
+            address: "127.0.0.1".into(),
+            port: 443,
+            ..Default::default()
+        }
+    }
+
+    /// The MASQUE client must run BBR, not quinn's Cubic default: the
+    /// tunnel rides lossy cellular paths where Cubic's loss-driven backoff
+    /// stalls it. BBR paces from a model, so it always reports a pacing
+    /// rate; Cubic derives pacing from window/RTT and reports none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn client_config_runs_bbr() {
+        let node = masque_node_with_new_key();
+        let client_config = build_client_config(&node, false).unwrap();
+        let (client_socket, server_socket) = mem_socket_pair(Duration::from_millis(1));
+        let (server_config, _cert) =
+            crate::quic::testutil::server_config_with_cert(&[b"h3"], true).unwrap();
+        let server = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            server_socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Some(incoming) = server.accept().await
+                && let Ok(conn) = incoming.await
+            {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                drop(conn);
+            }
+        });
+        let mut client = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            client_socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        client.set_default_client_config(client_config);
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect(server_addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("in-memory QUIC handshake timed out")
+        .unwrap();
+        let metrics = conn.congestion_state().metrics();
+        assert!(
+            metrics.pacing_rate.is_some(),
+            "MASQUE client must run BBR (pacing_rate set), not Cubic"
+        );
+        assert!(
+            metrics.ssthresh.is_none(),
+            "BBR has no slow-start threshold; Cubic does"
+        );
     }
 
     /// One IPv4 packet with a valid header checksum and a recognisable
