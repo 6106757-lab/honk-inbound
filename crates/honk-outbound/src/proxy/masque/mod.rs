@@ -332,6 +332,10 @@ impl TcpOutbound for MasqueHandler {
                     tunnel.label()
                 )
             })?;
+        // Fail the flow as soon as the carrier dies: the socket is bound to
+        // a packet device nobody reads anymore, and without this the relay
+        // would feed it until the kernel's retransmit timers give up.
+        let stream = tunnel.bind_stream(stream);
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );
@@ -400,6 +404,10 @@ impl TcpOutbound for MasqueHandler {
                     tunnel.label()
                 )
             })?;
+        // Fail the flow as soon as the carrier dies: the socket is bound to
+        // a packet device nobody reads anymore, and without this the relay
+        // would feed it until the kernel's retransmit timers give up.
+        let stream = tunnel.bind_stream(stream);
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );
@@ -451,6 +459,10 @@ impl MasqueHandler {
                     tunnel.label()
                 )
             })?;
+        // Fail the flow as soon as the carrier dies, same as the TCP side:
+        // a dead carrier leaves the packet device unread, so datagrams would
+        // otherwise wait out their reply timeouts instead of retiring.
+        let transport = tunnel.bind_packet_transport(transport);
         Ok(crate::proxy::packet_transport_with_owner(
             transport,
             Arc::clone(&tunnel),
