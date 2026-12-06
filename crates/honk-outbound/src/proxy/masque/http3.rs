@@ -20,6 +20,7 @@
 //! A WARP QUIC DATAGRAM's leading `0x00` is the Context ID, while an HTTP/2
 //! DATAGRAM capsule's leading `0x00` is the capsule type. They are unrelated.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -73,6 +74,95 @@ const IP_CONTEXT_ID: u64 = 0;
 /// stream: HTTP/3 control and QPACK streams are unidirectional, so its stream
 /// ID is 0 and the Quarter Stream ID (`stream_id / 4`) is also 0.
 const CONNECT_FLOW_ID: u64 = 0;
+
+/// One IP packet at a time, from the tunnel device toward the endpoint.
+/// [`TunnelDevice`] is the production source; tests substitute a source
+/// that never blocks, so the shuttle's consumption rate is observable.
+trait PacketSource: Send {
+    async fn recv_packet(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
+}
+
+impl PacketSource for TunnelDevice {
+    async fn recv_packet(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        TunnelDevice::recv_packet(self, buffer).await
+    }
+}
+
+/// Shuttle IP packets from the tunnel device to the MASQUE endpoint, one
+/// QUIC DATAGRAM each. Returns when the tunnel shuts down, the device
+/// closes, or the datagram transport fails.
+async fn shuttle_tun_to_h3(
+    mut source: impl PacketSource,
+    conn: quinn::Connection,
+    mut shutdown_signal: tokio::sync::watch::Receiver<bool>,
+    label: String,
+    mtu: u32,
+) {
+    let mut packet = vec![0u8; mtu as usize];
+    let mut packets = 0usize;
+    loop {
+        let outcome = {
+            let read = source.recv_packet(&mut packet);
+            tokio::pin!(read);
+            tokio::select! {
+                result = &mut read => result,
+                _ = shutdown_signal.changed() => break,
+            }
+        };
+        match outcome {
+            Ok(0) => break,
+            Ok(length) => {
+                packets += 1;
+                if packets == 1 {
+                    tracing::debug!("masque: first packet to {label}: {length} bytes (h3)");
+                }
+                let datagram = encode_ip_datagram(&packet[..length]);
+                // `send_datagram` drops the oldest queued datagram when the
+                // send buffer fills, so a fast tunnel kept producing while
+                // the path could not drain, and the backlog landed in kernel
+                // socket buffers. Waiting stalls the TUN reader until the
+                // path drains; racing the wait against shutdown keeps
+                // tunnel close from parking here.
+                let send = conn.send_datagram_wait(datagram);
+                tokio::pin!(send);
+                let sent = tokio::select! {
+                    result = &mut send => Some(result),
+                    _ = shutdown_signal.changed() => None,
+                };
+                let Some(sent) = sent else { break };
+                match sent {
+                    Ok(()) => {}
+                    Err(quinn::SendDatagramError::TooLarge) => {
+                        // One IP packet does not fit the current path MTU.
+                        // A real link drops that packet and keeps going;
+                        // the old unconditional `break` killed every
+                        // fronted tunnel on its first large packet.
+                        static SEND_DROPS: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let drops = SEND_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if drops <= 3 || drops.is_multiple_of(1000) {
+                            tracing::warn!(drops, "masque h3 dropped an oversized IP datagram");
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        // UnsupportedByPeer / Disabled / ConnectionLost
+                        // mean no IP packet can ever be carried again.
+                        tracing::warn!(
+                            %error,
+                            "masque h3 datagram transport failed; stopping tunnel"
+                        );
+                        break;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!("masque packet device read failed: {error}");
+                break;
+            }
+        }
+    }
+}
 
 /// Open a WARP connect-ip tunnel over HTTP/3.
 ///
@@ -174,63 +264,18 @@ pub async fn open_h3(
     let upstream_conn = connection.clone();
     let upstream_alive = LivenessGuard::new(Arc::clone(&alive));
     let upstream_shutdown = shutdown.clone();
-    let mut upstream_signal = shutdown_signal.clone();
+    let upstream_signal = shutdown_signal.clone();
     let upstream_label = tun_label.clone();
     tokio::spawn(async move {
         let _alive = upstream_alive;
-        let mut packet = vec![0u8; mtu as usize];
-        let mut packets = 0usize;
-        loop {
-            let outcome = {
-                let read = upstream_tun.recv_packet(&mut packet);
-                tokio::pin!(read);
-                tokio::select! {
-                    result = &mut read => result,
-                    _ = upstream_signal.changed() => break,
-                }
-            };
-            match outcome {
-                Ok(0) => break,
-                Ok(length) => {
-                    packets += 1;
-                    if packets == 1 {
-                        tracing::debug!(
-                            "masque: first packet to {upstream_label}: {length} bytes (h3)"
-                        );
-                    }
-                    let datagram = encode_ip_datagram(&packet[..length]);
-                    match upstream_conn.send_datagram(datagram) {
-                        Ok(()) => {}
-                        Err(quinn::SendDatagramError::TooLarge) => {
-                            // One IP packet does not fit the current path MTU.
-                            // A real link drops that packet and keeps going;
-                            // the old unconditional `break` killed every
-                            // fronted tunnel on its first large packet.
-                            static SEND_DROPS: std::sync::atomic::AtomicU64 =
-                                std::sync::atomic::AtomicU64::new(0);
-                            let drops = SEND_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
-                            if drops <= 3 || drops.is_multiple_of(1000) {
-                                tracing::warn!(drops, "masque h3 dropped an oversized IP datagram");
-                            }
-                            continue;
-                        }
-                        Err(error) => {
-                            // UnsupportedByPeer / Disabled / ConnectionLost
-                            // mean no IP packet can ever be carried again.
-                            tracing::warn!(
-                                %error,
-                                "masque h3 datagram transport failed; stopping tunnel"
-                            );
-                            break;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!("masque packet device read failed: {error}");
-                    break;
-                }
-            }
-        }
+        shuttle_tun_to_h3(
+            upstream_tun,
+            upstream_conn,
+            upstream_signal,
+            upstream_label,
+            mtu,
+        )
+        .await;
         let _ = upstream_shutdown.send(true);
     });
 
@@ -607,5 +652,311 @@ mod tests {
     fn warps_protocol_value_is_cf_connect_ip() {
         assert_eq!(WARP_PROTOCOL.as_str(), "cf-connect-ip");
         assert_ne!(WARP_PROTOCOL.as_str(), "connect-ip");
+    }
+
+    /// Congestion controller that never grows its window: a two-MTU window,
+    /// so at most one packet is in flight and the datagram send buffer drains
+    /// one packet per round trip, parking `send_datagram_wait` once the buffer
+    /// fills. Two MTUs is the floor: quinn blocks a packet when `in_flight +
+    /// segment >= window`, so a one-MTU window cannot send even the first
+    /// packet and the handshake deadlocks.
+    struct FrozenWindow;
+
+    impl quinn::congestion::Controller for FrozenWindow {
+        fn on_congestion_event(
+            &mut self,
+            _now: std::time::Instant,
+            _sent: std::time::Instant,
+            _is_persistent_congestion: bool,
+            _lost_bytes: u64,
+        ) {
+        }
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+        fn window(&self) -> u64 {
+            2400
+        }
+        fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+            Box::new(Self)
+        }
+        fn initial_window(&self) -> u64 {
+            2400
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    struct FrozenWindowFactory;
+
+    impl quinn::congestion::ControllerFactory for FrozenWindowFactory {
+        fn build(
+            self: Arc<Self>,
+            _now: std::time::Instant,
+            _current_mtu: u16,
+        ) -> Box<dyn quinn::congestion::Controller> {
+            Box::new(FrozenWindow)
+        }
+    }
+
+    /// Packet source that yields the same IP packet on every read and counts
+    /// reads, so the test can observe how fast the shuttle consumes packets.
+    struct CountingPacketSource {
+        packets: Arc<std::sync::atomic::AtomicUsize>,
+        packet: Vec<u8>,
+    }
+
+    impl PacketSource for CountingPacketSource {
+        async fn recv_packet(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.packets.fetch_add(1, Ordering::Relaxed);
+            let length = self.packet.len().min(buffer.len());
+            buffer[..length].copy_from_slice(&self.packet[..length]);
+            Ok(length)
+        }
+    }
+
+    /// One in-memory UDP datagram: payload plus the sender's address, so the
+    /// receiving endpoint can route its reply.
+    struct MemDatagram {
+        src: SocketAddr,
+        payload: Vec<u8>,
+    }
+
+    /// A quinn `AsyncUdpSocket` backed by tokio channels instead of the
+    /// kernel: the sandbox forbids UDP sockets outright, and the fixed
+    /// delivery delay makes the round trip — and therefore the datagram
+    /// drain rate — deterministic.
+    #[derive(Debug)]
+    struct MemUdpSocket {
+        addr: SocketAddr,
+        inbound: std::sync::Mutex<tokio::sync::mpsc::Receiver<MemDatagram>>,
+        peer: tokio::sync::mpsc::Sender<MemDatagram>,
+        delay: Duration,
+        inflight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// `try_send` never reports `WouldBlock` — delivery is deferred to a
+    /// spawned task — so the writability poller can always answer ready.
+    #[derive(Debug)]
+    struct AlwaysWritable;
+
+    impl quinn::UdpPoller for AlwaysWritable {
+        fn poll_writable(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for MemUdpSocket {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            Box::pin(AlwaysWritable)
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+            // Bound the deferred deliveries: an unthrottled sender must not
+            // turn the test into an unbounded queue of spawned tasks. UDP
+            // may drop.
+            if self
+                .inflight
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                >= 8192
+            {
+                self.inflight
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+            let datagram = MemDatagram {
+                src: self.addr,
+                payload: transmit.contents.to_vec(),
+            };
+            let peer = self.peer.clone();
+            let delay = self.delay;
+            let inflight = Arc::clone(&self.inflight);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = peer.try_send(datagram);
+                inflight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            bufs: &mut [std::io::IoSliceMut<'_>],
+            meta: &mut [quinn::udp::RecvMeta],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let mut inbound = self.inbound.lock().unwrap();
+            match inbound.poll_recv(cx) {
+                std::task::Poll::Ready(Some(datagram)) => {
+                    let len = datagram.payload.len().min(bufs[0].len());
+                    bufs[0][..len].copy_from_slice(&datagram.payload[..len]);
+                    meta[0] = quinn::udp::RecvMeta {
+                        addr: datagram.src,
+                        len,
+                        stride: len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    std::task::Poll::Ready(Ok(1))
+                }
+                // The peer is gone; park instead of spinning on empty reads.
+                std::task::Poll::Ready(None) => std::task::Poll::Pending,
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+    }
+
+    fn mem_socket_pair(delay: Duration) -> (Arc<MemUdpSocket>, Arc<MemUdpSocket>) {
+        let (client_tx, client_rx) = tokio::sync::mpsc::channel::<MemDatagram>(1024);
+        let (server_tx, server_rx) = tokio::sync::mpsc::channel::<MemDatagram>(1024);
+        let client_addr: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:10002".parse().unwrap();
+        let client = Arc::new(MemUdpSocket {
+            addr: client_addr,
+            inbound: std::sync::Mutex::new(client_rx),
+            peer: server_tx,
+            delay,
+            inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let server = Arc::new(MemUdpSocket {
+            addr: server_addr,
+            inbound: std::sync::Mutex::new(server_rx),
+            peer: client_tx,
+            delay,
+            inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        (client, server)
+    }
+
+    /// A QUIC pair over in-memory sockets whose client can only keep one
+    /// packet in flight: the server accepts and then never reads datagrams,
+    /// and the 5ms one-way link delay makes the client's send buffer drain
+    /// at one packet per ~10ms round trip.
+    async fn throttled_quic_pair() -> (quinn::Endpoint, quinn::Endpoint, quinn::Connection) {
+        let (client_socket, server_socket) = mem_socket_pair(Duration::from_millis(5));
+        let (server_config, cert) =
+            crate::quic::testutil::server_config_with_cert(&[b"h3"], true).unwrap();
+        let server = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            server_socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let acceptor = server.clone();
+        tokio::spawn(async move {
+            // Accept one connection and hold it open without reading
+            // datagrams; the endpoint is dropped when the test ends.
+            if let Some(incoming) = acceptor.accept().await
+                && let Ok(conn) = incoming.await
+            {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                drop(conn);
+            }
+        });
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots
+            .add(tokio_rustls::rustls::pki_types::CertificateDer::from(cert))
+            .unwrap();
+        let mut rustls_cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        rustls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client_config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg).unwrap(),
+        ));
+        let mut transport = quinn::TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(FrozenWindowFactory));
+        client_config.transport_config(Arc::new(transport));
+        let mut client = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            client_socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        client.set_default_client_config(client_config);
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect(server_addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("in-memory QUIC handshake timed out")
+        .unwrap();
+        (server, client, conn)
+    }
+
+    // Multi-threaded: without the fix the shuttle never yields, so on a
+    // current-thread runtime it would starve the test's own timers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shuttle_stalls_when_datagram_buffer_fills() {
+        let (_server, _client, conn) = throttled_quic_pair().await;
+        let (shutdown, signal) = tokio::sync::watch::channel(false);
+        let packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = CountingPacketSource {
+            packets: Arc::clone(&packets),
+            packet: vec![0x45u8; 1000],
+        };
+        let shuttle = tokio::spawn(shuttle_tun_to_h3(
+            source,
+            conn,
+            signal,
+            "test".to_string(),
+            1500,
+        ));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let consumed = packets.load(Ordering::Relaxed);
+        let _ = shutdown.send(true);
+        tokio::time::timeout(Duration::from_secs(5), shuttle)
+            .await
+            .expect("shuttle did not stop after shutdown")
+            .unwrap();
+        // Calibrated: with backpressure the shuttle consumes ~1,100 packets
+        // in 500ms (one 1 MiB send buffer plus one packet per ~10ms round
+        // trip); without it, ~180,000. 10,000 sits an order of magnitude
+        // from both.
+        assert!(
+            consumed < 10_000,
+            "shuttle consumed {consumed} packets in 500ms with a one-packet window; backpressure is not stalling it"
+        );
+    }
+
+    // Multi-threaded: without the fix the shuttle never yields, so on a
+    // current-thread runtime it would starve the test's own timers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shuttle_send_wait_is_interrupted_by_shutdown() {
+        let (_server, _client, conn) = throttled_quic_pair().await;
+        let (shutdown, signal) = tokio::sync::watch::channel(false);
+        let packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = CountingPacketSource {
+            packets: Arc::clone(&packets),
+            packet: vec![0x45u8; 1000],
+        };
+        let shuttle = tokio::spawn(shuttle_tun_to_h3(
+            source,
+            conn,
+            signal,
+            "test".to_string(),
+            1500,
+        ));
+        // Let the send buffer fill so the shuttle parks inside
+        // `send_datagram_wait` before closing the tunnel.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = shutdown.send(true);
+        tokio::time::timeout(Duration::from_secs(5), shuttle)
+            .await
+            .expect("shuttle did not stop after shutdown while blocked in send_datagram_wait")
+            .unwrap();
     }
 }
