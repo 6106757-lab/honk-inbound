@@ -130,7 +130,13 @@ pub(crate) enum CloseAction {
 pub(crate) struct ConnectionOwner {
     pub(crate) signal: Arc<CloseSignal>,
     pub(crate) action: CloseAction,
-    pub(crate) groups: Vec<String>,
+    /// Groups the row rides on, for bulk group closes. A TCP row is
+    /// registered before its dial starts (so the panel can close it while
+    /// it is still dialing) with only its routed outbound known; the
+    /// winner's groups are filled in once the dial succeeds, so the set
+    /// must be updatable without replacing the owner (a close may already
+    /// have selected it).
+    pub(crate) groups: parking_lot::RwLock<Vec<String>>,
 }
 
 struct TrackedConnection {
@@ -465,7 +471,7 @@ impl ConnectionTracker {
             .filter_map(|tracked| {
                 let owner = tracked.owner.as_ref()?;
                 (network.is_none_or(|network| tracked.entry.network == network)
-                    && owner.groups.iter().any(|id| id == group))
+                    && owner.groups.read().iter().any(|id| id == group))
                 .then(|| SelectedConnection {
                     id: tracked.entry.id.clone(),
                     owner: Some(Arc::clone(owner)),
@@ -595,6 +601,30 @@ impl ConnectionTracker {
         }
     }
 
+    /// Fill in the routed identity of a row registered before its dial
+    /// finished: the winning node, its selection chain and its groups.
+    /// The dial winner is only known after the race, so an early row
+    /// provisionally names the routed outbound with no chain; the panel
+    /// and node-death close read these fields, so they must be completed
+    /// once the winner is known. A missing row means the flow already
+    /// retired (closed mid-dial, dial failed); nothing to update.
+    pub(crate) fn update_routed(
+        &self,
+        id: &str,
+        proxy: String,
+        chains: Vec<String>,
+        groups: Vec<String>,
+    ) {
+        let Some(mut tracked) = self.entries.get_mut(id) else {
+            return;
+        };
+        tracked.entry.proxy = proxy;
+        tracked.entry.chains = chains;
+        if let Some(owner) = tracked.owner.as_ref() {
+            *owner.groups.write() = groups;
+        }
+    }
+
     /// Remove a connection from the tracker.
     pub fn remove(&self, id: &str) {
         self.entries.remove(id);
@@ -712,7 +742,7 @@ mod tests {
                 action: CloseAction::Inbound {
                     cancel: Arc::clone(&cancel),
                 },
-                groups: Vec::new(),
+                groups: parking_lot::RwLock::new(Vec::new()),
             },
         );
         (id, cancel, signal)

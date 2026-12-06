@@ -4410,7 +4410,7 @@ async fn node_death_closes_tracked_connection() {
                 action: crate::connection_tracker::CloseAction::Inbound {
                     cancel: Arc::clone(&cancel),
                 },
-                groups: Vec::new(),
+                groups: parking_lot::RwLock::new(Vec::new()),
             },
         );
         (id, cancel, signal)
