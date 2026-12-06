@@ -2856,7 +2856,7 @@ dependencies = [
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "git+https://github.com/6106757-lab/quinn?rev=43c59fc09a9496fe1e41bb4254d6bff5e72880f8#43c59fc09a9496fe1e41bb4254d6bff5e72880f8"
+source = "git+https://github.com/6106757-lab/quinn?rev=846b559db97c33554ce1e0e908e9bbcd35c74801#846b559db97c33554ce1e0e908e9bbcd35c74801"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2876,7 +2876,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/6106757-lab/quinn?rev=43c59fc09a9496fe1e41bb4254d6bff5e72880f8#43c59fc09a9496fe1e41bb4254d6bff5e72880f8"
+source = "git+https://github.com/6106757-lab/quinn?rev=846b559db97c33554ce1e0e908e9bbcd35c74801#846b559db97c33554ce1e0e908e9bbcd35c74801"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2900,7 +2900,7 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "git+https://github.com/6106757-lab/quinn?rev=43c59fc09a9496fe1e41bb4254d6bff5e72880f8#43c59fc09a9496fe1e41bb4254d6bff5e72880f8"
+source = "git+https://github.com/6106757-lab/quinn?rev=846b559db97c33554ce1e0e908e9bbcd35c74801#846b559db97c33554ce1e0e908e9bbcd35c74801"
 dependencies = [
  "cfg_aliases",
  "libc",
