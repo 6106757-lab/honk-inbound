@@ -142,7 +142,7 @@ fn parse_address(bytes: &[u8], start: usize) -> Option<(InboundTarget, u16, usiz
 /// **real peer returned by `PacketTransport::recv_packet`**, never a captured
 /// request target: the packet contract requires replies to carry the genuine
 /// peer, and faking it makes clients treat a reply as a new association.
-fn wrap_reply_addr(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
+pub(in crate::control) fn wrap_reply_addr(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + payload.len());
     out.extend_from_slice(&[0x00, 0x00, 0x00]);
     encode_address(&mut out, source.ip());
@@ -766,6 +766,18 @@ mod tests {
             &out[2 + "home.example.com".len()..],
             &12001u16.to_be_bytes()
         );
+    }
+
+    #[test]
+    fn wrap_reply_addr_pins_socks5_wire_format() {
+        // The driver-side SOCKS5 sink reuses this encoder; pin the bytes
+        // here so a format drift fails fast without a live UDP round trip.
+        let source: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let wrapped = wrap_reply_addr(source, b"reply");
+        let mut expected = vec![0u8, 0, 0, 0x01, 127, 0, 0, 1];
+        expected.extend_from_slice(&5353u16.to_be_bytes());
+        expected.extend_from_slice(b"reply");
+        assert_eq!(wrapped, expected);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use super::overall_dial_timeout;
 use super::routing::{RoutingDecision, build_connection_info, connection_chains};
-use crate::control::udp_endpoint::{RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal};
+use crate::control::udp_endpoint::{
+    DriverReplySocket, RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal,
+};
 use crate::control::*;
 use crate::group::SelectionNetwork;
 
@@ -700,21 +702,27 @@ impl ControlPlaneHandle {
         // Both capacity (at reservation time) and anyfrom creation happen
         // after the winner is finalized and before the only first send. Any
         // failure is fail-closed; there is no listener-socket fallback.
+        // A SOCKS5 flow needs no anyfrom socket: replies go back through
+        // the ASSOCIATE relay socket, so creation is skipped entirely
+        // rather than built and unused.
         let reply_ready_started = std::time::Instant::now();
-        let reply_socket = match self.udp_pool.create_reply_socket(original_dst) {
-            Ok(socket) => Arc::new(socket),
-            Err(error) => {
-                if let Some(terminal) = &native_terminal {
-                    terminal.outcome(UdpTerminal::ReplySocketFailed);
+        let reply_socket = match lease.take_socks5_relay() {
+            Some(relay) => DriverReplySocket::Socks5(relay),
+            None => match self.udp_pool.create_reply_socket(original_dst) {
+                Ok(socket) => DriverReplySocket::Bounded(Arc::new(socket)),
+                Err(error) => {
+                    if let Some(terminal) = &native_terminal {
+                        terminal.outcome(UdpTerminal::ReplySocketFailed);
+                    }
+                    self.stats
+                        .record_udp_reply_ready_latency(reply_ready_started.elapsed());
+                    outbound_tracker.increment_errors();
+                    if let Some(reporter) = &score_reporter {
+                        reporter.finish(crate::group::ScoreOutcome::Cancelled);
+                    }
+                    return Err(error.into());
                 }
-                self.stats
-                    .record_udp_reply_ready_latency(reply_ready_started.elapsed());
-                outbound_tracker.increment_errors();
-                if let Some(reporter) = &score_reporter {
-                    reporter.finish(crate::group::ScoreOutcome::Cancelled);
-                }
-                return Err(error.into());
-            }
+            },
         };
         self.stats
             .record_udp_reply_ready_latency(reply_ready_started.elapsed());
@@ -737,7 +745,7 @@ impl ControlPlaneHandle {
                 attachment,
                 original_dst,
                 target_domain.as_deref(),
-                Arc::clone(&reply_socket),
+                reply_socket.clone(),
                 outbound_tracker.clone(),
                 node.id,
                 scheduler_ipver,
