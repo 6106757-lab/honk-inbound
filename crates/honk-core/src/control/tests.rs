@@ -2537,6 +2537,134 @@ async fn udp_stats_lifecycle_dial_error_closes_guard_and_samples_dial() {
 }
 
 #[tokio::test]
+async fn socks5_lease_marker_routes_reply_through_socks5_sink() {
+    let mut config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+    config.global.nfqueue_enable = false;
+    config.global.dial_mode = "ip".into();
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = udp_test_handle(
+        config,
+        UdpTestMode::DnsResponse {
+            dials: Arc::clone(&dials),
+        },
+        8,
+    );
+    // The SOCKS5 client and relay sockets.
+    let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = peer_socket.local_addr().unwrap();
+    let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay_socket.local_addr().unwrap();
+    let target = addr("203.0.113.2:443");
+    let payload = b"query-payload";
+    // Reserve, mark the lease as SOCKS5, then serve — serve_test_udp_to
+    // inlined so the marker lands between reserve and serve.
+    let slow_permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .unwrap();
+    let mut lease = match handle.udp_pool.reserve_or_enqueue(
+        client,
+        target,
+        payload,
+        slow_permit,
+        &handle.stats,
+    ) {
+        crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("socks5 marker fixture must initialize"),
+    };
+    lease.set_socks5_relay(Arc::clone(&relay_socket));
+    tokio::time::timeout(Duration::from_secs(2), handle.serve_udp_connection(lease))
+        .await
+        .expect("SOCKS5 serve timed out")
+        .unwrap();
+
+    // The test transport echoes the payload with the QR bit set; the
+    // reply must arrive SOCKS5-wrapped from the relay socket, addressed
+    // with the real reply peer.
+    let mut echoed = payload.to_vec();
+    echoed[2] |= 0x80;
+    let mut expected = vec![0u8, 0, 0, 0x01];
+    expected.extend_from_slice(&[203, 0, 113, 2]);
+    expected.extend_from_slice(&443u16.to_be_bytes());
+    expected.extend_from_slice(&echoed);
+    let mut buf = [0u8; 64];
+    let (n, source) = tokio::time::timeout(Duration::from_secs(1), peer_socket.recv_from(&mut buf))
+        .await
+        .expect("SOCKS5 reply timed out")
+        .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    handle.udp_pool.remove(client, target);
+}
+
+#[tokio::test]
+async fn socks5_lease_marker_skips_anyfrom_reply_socket_creation() {
+    // With the marker set, serve must never call the reply-socket factory:
+    // a SOCKS5 flow needs no anyfrom socket, so creation is skipped
+    // entirely rather than built and unused. Serve returns after the first
+    // ack; the reply send that follows runs in the background driver and
+    // is not asserted here.
+    let mut config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+    config.global.nfqueue_enable = false;
+    config.global.dial_mode = "ip".into();
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = udp_test_handle_with_reply_factory(
+        config,
+        UdpTestMode::DnsResponse {
+            dials: Arc::clone(&dials),
+        },
+        8,
+        Arc::new(FailingUdpTestReplySocketFactory),
+    );
+    let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let client = addr("10.0.0.2:53000");
+    let target = addr("203.0.113.2:443");
+    let slow_permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .unwrap();
+    let mut lease = match handle.udp_pool.reserve_or_enqueue(
+        client,
+        target,
+        b"query-payload",
+        slow_permit,
+        &handle.stats,
+    ) {
+        crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("socks5 marker fixture must initialize"),
+    };
+    lease.set_socks5_relay(Arc::clone(&relay_socket));
+    tokio::time::timeout(Duration::from_secs(2), handle.serve_udp_connection(lease))
+        .await
+        .expect("SOCKS5 serve timed out")
+        .unwrap();
+    handle.udp_pool.remove(client, target);
+
+    // Without the marker, the same serve must fail: anyfrom creation is
+    // fail-closed and there is no listener-socket fallback.
+    let client2 = addr("10.0.0.3:53000");
+    let slow_permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .unwrap();
+    let lease2 = match handle.udp_pool.reserve_or_enqueue(
+        client2,
+        target,
+        b"query-payload",
+        slow_permit,
+        &handle.stats,
+    ) {
+        crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("unmarked fixture must initialize"),
+    };
+    let served = tokio::time::timeout(Duration::from_secs(2), handle.serve_udp_connection(lease2))
+        .await
+        .expect("unmarked serve timed out");
+    assert!(
+        served.is_err(),
+        "unmarked serve must fail at anyfrom creation"
+    );
+    handle.udp_pool.remove(client2, target);
+}
+
+#[tokio::test]
 async fn udp_init_lease_capacity_rejection_happens_before_route_or_send() {
     let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
     let handle = udp_test_handle(config, UdpTestMode::Success, 0);

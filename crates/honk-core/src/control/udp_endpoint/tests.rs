@@ -219,7 +219,9 @@ async fn run_endpoint_driver(
         UdpDriverContext {
             endpoint,
             queue_rx,
-            reply_socket: Arc::new(ReplySocket::untracked(reply_socket)),
+            reply_socket: super::driver::DriverReplySocket::Bounded(Arc::new(
+                ReplySocket::untracked(reply_socket),
+            )),
             foreign_replies: ForeignReplySockets::for_one_endpoint(),
             client_addr,
             client_dst,
@@ -1775,7 +1777,9 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
                 UdpDriverContext {
                     endpoint: Arc::clone(&endpoint),
                     queue_rx: lease.take_queue_receiver().unwrap(),
-                    reply_socket: Arc::new(ReplySocket::untracked(test_reply_socket().await)),
+                    reply_socket: super::driver::DriverReplySocket::Bounded(Arc::new(
+                        ReplySocket::untracked(test_reply_socket().await),
+                    )),
                     foreign_replies: ForeignReplySockets::for_one_endpoint(),
                     client_addr: client,
                     client_dst: relay,
@@ -1927,6 +1931,85 @@ async fn udp_endpoint_reply_sources_follow_target_policy() {
         driver.abort();
         assert!(pool.shutdown().await.joined);
     }
+}
+
+#[tokio::test]
+async fn socks5_reply_sink_wraps_reply_with_real_peer() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    // The SOCKS5 client: replies must arrive on this socket.
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = client_socket.local_addr().unwrap();
+    // The SOCKS5 relay socket: replies must come from it, SOCKS5-wrapped.
+    let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay_socket.local_addr().unwrap();
+    // The real reply peer differs from the routed target, so the domain
+    // rewrite (source -> client_dst) is exercised: the header must carry
+    // the real peer, never the rewritten target.
+    let real_peer: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+    let target: SocketAddr = "127.0.0.1:53".parse().unwrap();
+    let transport = Arc::new(
+        ScriptedPacketTransport::with_receive_actions(
+            real_peer,
+            [DriverSendAction::Ok],
+            [
+                DriverReceiveAction::Packet {
+                    data: b"reply".to_vec(),
+                    source: real_peer,
+                },
+                DriverReceiveAction::Pending,
+            ],
+        )
+        .allowing_full_cone_replies(),
+    );
+    let endpoint = Arc::new(UdpEndpoint::new_scored(
+        transport,
+        real_peer,
+        true,
+        TEST_NODE_ID,
+        honk_outbound::alive::IpVersion::V4,
+        None,
+    ));
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, target, b"request", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("socks5 reply fixture must initialize"),
+    };
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        target,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        super::driver::DriverReplySocket::Socks5(Arc::clone(&relay_socket)),
+        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(endpoint));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+
+    // Expected bytes built by hand so the test pins the wire format
+    // instead of trusting the production encoder.
+    let mut expected = vec![0u8, 0, 0, 0x01];
+    expected.extend_from_slice(&[127, 0, 0, 1]);
+    expected.extend_from_slice(&5353u16.to_be_bytes());
+    expected.extend_from_slice(b"reply");
+    let mut buf = [0u8; 64];
+    let (n, source) =
+        tokio::time::timeout(Duration::from_secs(1), client_socket.recv_from(&mut buf))
+            .await
+            .expect("SOCKS5 reply timed out")
+            .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    driver.abort();
+    assert!(pool.shutdown().await.joined);
 }
 
 #[tokio::test]

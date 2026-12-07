@@ -330,6 +330,11 @@ pub(in crate::control) struct UdpInitLease {
     _initializer_guard: UdpInitializerGuard,
     connection_guard: Option<ActiveConnectionGuard>,
     committed: bool,
+    /// The SOCKS5 ASSOCIATE relay socket for this flow, when the flow came
+    /// in over SOCKS5 UDP. Set after reserve, before serve; unlike
+    /// `packet_route` this is not native-api-gated, because SOCKS5 works
+    /// in default builds too.
+    socks5_relay: Option<Arc<UdpSocket>>,
     #[cfg(feature = "native-api")]
     packet_route: Option<crate::control::udp_ingress::PacketRoute>,
     #[cfg(feature = "native-api")]
@@ -337,6 +342,18 @@ pub(in crate::control) struct UdpInitLease {
 }
 
 impl UdpInitLease {
+    /// Test-only until the SOCKS5 adapter sets the marker in production:
+    /// no production caller exists yet, so an ungated setter trips
+    /// dead-code in the lib build.
+    #[cfg(test)]
+    pub(in crate::control) fn set_socks5_relay(&mut self, relay: Arc<UdpSocket>) {
+        self.socks5_relay = Some(relay);
+    }
+
+    pub(in crate::control) fn take_socks5_relay(&mut self) -> Option<Arc<UdpSocket>> {
+        self.socks5_relay.take()
+    }
+
     #[cfg(feature = "native-api")]
     pub(in crate::control) fn set_packet_trace_id(&mut self, trace_id: Option<u32>) {
         self.packet_trace_id =
@@ -890,6 +907,7 @@ impl UdpEndpointPool {
             initializer,
             _initializer_guard: initializer_guard,
             connection_guard: None,
+            socks5_relay: None,
             #[cfg(feature = "native-api")]
             packet_route: None,
             #[cfg(feature = "native-api")]
