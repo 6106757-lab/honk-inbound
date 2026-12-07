@@ -630,13 +630,23 @@ async fn ensure_flow<'a>(
         routed.ipver,
         ProbeDomain::DataUdp,
     )?;
+    // Pin the dial to the live generation, exactly as the eBPF UDP path does.
+    // A handler without a generation cannot own session-layer state: MASQUE in
+    // particular hard-rejects `dial_udp_transport` because its IP tunnel lives
+    // in the node runtime. Dialling the same node through `runtime_ctx` gives
+    // it the generation-owned tunnel a direct client (or the tproxy path) gets,
+    // so an inbound SOCKS5 UDP association can reach MASQUE/H3-family nodes.
+    let generation = handle.runtime_registry.read().clone();
+    let dial_ctx = honk_outbound::proxy::detour::DetourDialCtx::root(routed.connect_timeout);
     let transport = handle
         .proxy_registry
-        .dial_udp_transport(
-            &node,
+        .dial_udp_transport_runtime_ctx(
+            Arc::clone(&generation),
+            node.id,
             routed.target,
             routed.target_domain.as_deref(),
             routed.connect_timeout,
+            &dial_ctx,
         )
         .await?;
 
