@@ -28,8 +28,8 @@
 //! network discovery). The session owns exactly one observation row, and the
 //! per-target flows live in the shared pool with their own tracker rows.
 //! The session row carries no routing of its own — the pipeline records
-//! each flow's outbound, rule and domain; the row exists so the panel can
-//! close the whole association.
+//! each flow's outbound, rule, domain and bytes; the row exists so the
+//! panel can close the whole association.
 //!
 //! Lifecycle: the TCP control connection owns the session (RFC 1928 says the
 //! UDP association terminates when the control connection closes). Closing it
@@ -50,7 +50,7 @@ use honk_config::UdpHost;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
@@ -349,10 +349,7 @@ fn register_session(
     handle: &ControlPlaneHandle,
     peer: SocketAddr,
     target: SocketAddr,
-    target_domain: Option<String>,
     cancel: &Arc<Notify>,
-    upload: Arc<AtomicU64>,
-    download: Arc<AtomicU64>,
 ) -> SessionRow {
     let signal = CloseSignal::new();
     let owner = ConnectionOwner {
@@ -368,22 +365,26 @@ fn register_session(
         ConnectionEntry {
             id: uuid::Uuid::new_v4().to_string(),
             source: peer.to_string(),
+            // First target only: the row's identity, not "the" target —
+            // one association carries datagrams for many targets.
             destination: target.to_string(),
-            // Routing is decided per flow by the shared pipeline; the
-            // session row carries no outbound of its own. Its job is the
-            // close action below, not the display of one target's route.
+            // Routing is decided per flow by the shared pipeline, and the
+            // per-flow rows carry the outbound, rule, domain and bytes.
+            // This row carries no routing, no domain and no byte counts
+            // of its own; its job is the close action below, and the
+            // empty fields say so instead of showing one flow's values.
             proxy: String::new(),
             #[cfg(feature = "native-api")]
             routed_outbound: None,
             #[cfg(feature = "native-api")]
             native_flow_id: None,
-            rule: "Match".to_owned(),
+            rule: String::new(),
             rule_payload: String::new(),
             chains: Vec::new(),
-            upload: Arc::clone(&upload),
-            download: Arc::clone(&download),
+            upload: Arc::new(AtomicU64::new(0)),
+            download: Arc::new(AtomicU64::new(0)),
             start_time: std::time::Instant::now(),
-            domain: target_domain,
+            domain: None,
             network: "udp".to_owned(),
             process: None,
             process_path: None,
@@ -429,11 +430,6 @@ pub(super) async fn serve_udp_associate(
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let session_cancel = Arc::new(Notify::new());
-    // Byte counters are session-wide. Upload is counted here, per datagram
-    // handed to the pool; download stays zero — replies travel through the
-    // pool driver, and the per-flow tracker rows carry the real counts.
-    let session_upload = Arc::new(AtomicU64::new(0));
-    let session_download = Arc::new(AtomicU64::new(0));
     // Created on the first datagram whose target resolves; a session that
     // never delivers a parsable, resolvable datagram stays invisible.
     let mut session_row: Option<SessionRow> = None;
@@ -479,7 +475,9 @@ pub(super) async fn serve_udp_associate(
                         continue;
                     }
                 };
-                let (target, target_domain) =
+                // The header domain only resolves the target IP; it never
+                // reaches routing, so it is discarded here.
+                let (target, _) =
                     match resolve_target(&prepared.target, prepared.port, peer, handle).await {
                         Ok(value) => value,
                         Err(error) => {
@@ -488,15 +486,7 @@ pub(super) async fn serve_udp_associate(
                         }
                     };
                 if session_row.is_none() {
-                    session_row = Some(register_session(
-                        handle,
-                        peer,
-                        target,
-                        target_domain,
-                        &session_cancel,
-                        Arc::clone(&session_upload),
-                        Arc::clone(&session_download),
-                    ));
+                    session_row = Some(register_session(handle, peer, target, &session_cancel));
                 }
                 let key = (peer, target);
                 if !flows.contains_key(&key) && flows.len() >= MAX_FLOWS_PER_SESSION {
@@ -530,8 +520,6 @@ pub(super) async fn serve_udp_associate(
                                 last_active: Instant::now(),
                             },
                         );
-                        session_upload
-                            .fetch_add(prepared.payload.len() as u64, Ordering::Relaxed);
                         let serve_handle = handle.clone();
                         tokio::spawn(async move {
                             if let Err(error) =
@@ -545,8 +533,6 @@ pub(super) async fn serve_udp_associate(
                         if let Some(flow) = flows.get_mut(&key) {
                             flow.last_active = Instant::now();
                         }
-                        session_upload
-                            .fetch_add(prepared.payload.len() as u64, Ordering::Relaxed);
                     }
                     EndpointReservation::CapacityRejected
                     | EndpointReservation::QueueFull
@@ -627,6 +613,7 @@ pub(super) fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn relay_bound_to_private() -> std::sync::Arc<UdpRelay> {
         // A bound std socket supplies the local_addr; the socket itself is not
@@ -970,6 +957,87 @@ mod tests {
             "second packet must reuse the flow, not redial"
         );
         end_associate(harness).await;
+        handle.udp_pool.remove(peer, target);
+    }
+
+    /// The session row is only a close handle plus identity: it carries
+    /// no routing, no domain and no byte counts of its own — those live
+    /// on the per-flow tracker rows. A session that showed one flow's
+    /// rule or domain would mislead the panel about the whole association.
+    #[tokio::test]
+    async fn socks5_session_row_carries_no_routing_or_bytes() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        // The per-flow row shares the peer source; the session row is the
+        // one with no proxy — the pipeline records the outbound per flow.
+        let tracker = Arc::clone(&handle.connection_tracker);
+        let found = Arc::new(std::sync::Mutex::new(None));
+        let found_for_poll = Arc::clone(&found);
+        let tracker_for_poll = Arc::clone(&tracker);
+        poll_until(Duration::from_secs(2), move || {
+            let mut slot = found_for_poll.lock().unwrap();
+            *slot = None;
+            for row in tracker_for_poll.snapshot() {
+                if row.source == peer.to_string() && row.proxy.is_empty() {
+                    *slot = Some((
+                        row.rule,
+                        row.rule_payload,
+                        row.chains,
+                        row.domain,
+                        row.upload,
+                        row.download,
+                    ));
+                    break;
+                }
+            }
+            slot.is_some()
+        })
+        .await;
+        let (rule, rule_payload, chains, domain, upload, download) =
+            found.lock().unwrap().take().unwrap();
+        assert_eq!(rule, "", "session row must not show a rule");
+        assert_eq!(rule_payload, "", "session row must not show a rule payload");
+        assert!(chains.is_empty(), "session row must not show chains");
+        assert_eq!(
+            domain, None,
+            "session row must not show one target's domain"
+        );
+        assert_eq!(upload, 0, "session row must not count bytes");
+        assert_eq!(download, 0, "session row must not count bytes");
+        end_associate(harness).await;
+        // Dropping the session retires its row; the per-flow row is not
+        // the one being asserted here (it carries the node proxy).
+        poll_until(Duration::from_secs(2), || {
+            !tracker
+                .snapshot()
+                .iter()
+                .any(|row| row.source == peer.to_string() && row.proxy.is_empty())
+        })
+        .await;
         handle.udp_pool.remove(peer, target);
     }
 
