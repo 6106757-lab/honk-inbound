@@ -342,10 +342,8 @@ pub(in crate::control) struct UdpInitLease {
 }
 
 impl UdpInitLease {
-    /// Test-only until the SOCKS5 adapter sets the marker in production:
-    /// no production caller exists yet, so an ungated setter trips
-    /// dead-code in the lib build.
-    #[cfg(test)]
+    /// Set by the SOCKS5 adapter after reserve, before serve: the relay
+    /// socket the shared pipeline must use for this flow's replies.
     pub(in crate::control) fn set_socks5_relay(&mut self, relay: Arc<UdpSocket>) {
         self.socks5_relay = Some(relay);
     }
