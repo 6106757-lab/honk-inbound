@@ -1168,6 +1168,50 @@ fn stateless_udp_retirement_has_no_kernel_flow_identity() {
 }
 
 #[test]
+fn unpublished_model_flow_retires_without_kernel_entries() {
+    // The reason follows whether the owner carries a kernel identity:
+    // a (0, None) model flow was never published, so its removal must
+    // not ask the worker to retire conntrack entries, while the same
+    // tuple with a kernel-captured incarnation still does.
+    for (owner, expected) in [
+        (
+            UdpFlowOwner::new(0, None).unwrap(),
+            RemovalReason::NeverPublished,
+        ),
+        (
+            UdpFlowOwner::new(0, Some(41)).unwrap(),
+            RemovalReason::UserspaceEndpointRetired,
+        ),
+    ] {
+        let pool = Arc::new(UdpEndpointPool::new());
+        let stats = StatsManager::new();
+        let client = make_addr("10.0.0.1", 12345);
+        let dst = make_addr("8.8.8.8", 443);
+        let (tx, mut rx) = mpsc::channel(1);
+        pool.set_remove_sink(tx);
+        let lease = match pool.reserve_or_enqueue_at(
+            client,
+            dst,
+            b"model",
+            None,
+            owner,
+            pool.initialization_epoch(),
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            queue_now(),
+            &stats,
+        ) {
+            EndpointReservation::Initializing(lease) => lease,
+            _ => panic!("UDP must reserve with owner {owner:?}"),
+        };
+        drop(lease);
+        let removal = rx.try_recv().unwrap();
+        assert_eq!(removal.owner, owner);
+        assert_eq!(removal.reason, expected);
+        pool.finish_removal(&removal, true);
+    }
+}
+
+#[test]
 fn source53_staged_udp_keeps_token_and_incarnation_proof() {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = StatsManager::new();

@@ -130,7 +130,8 @@ fn quiescence_preserves_native_udp_publication_completed_after_scan() -> anyhow:
 
 #[test]
 #[ignore = "requires root and Linux 6.6+; run in the isolated VM gate"]
-fn udp_admission_requires_current_token_and_nonzero_56_bit_incarnation() {
+fn udp_admission_admits_token_zero_model_flow_without_kernel_state() {
+    use crate::ebpf::UdpFlowOwner;
     use honk_ebpf_common::conn::FLOW_INCARNATION_MAX;
 
     let mut backend = retirement_fixture();
@@ -140,11 +141,29 @@ fn udp_admission_requires_current_token_and_nonzero_56_bit_incarnation() {
             l4proto: libc::IPPROTO_UDP as u8,
             ..TuplesKey::default()
         };
-        assert!(
-            backend
-                .udp_flow_owner(token, backend.conn_state_lookup(&key).unwrap())
-                .is_err()
-        );
+        // Without kernel state only a token-zero model owner admits; a
+        // nonzero token still needs a current state to vouch for it.
+        if token == 0 {
+            assert_eq!(
+                backend
+                    .udp_flow_owner(token, backend.conn_state_lookup(&key).unwrap())
+                    .unwrap()
+                    .incarnation(),
+                None
+            );
+            assert!(
+                backend
+                    .verify_udp_admission(&key, UdpFlowOwner::new(0, None).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(
+                backend
+                    .udp_flow_owner(token, backend.conn_state_lookup(&key).unwrap())
+                    .is_err()
+            );
+        }
         for incarnation in [1, FLOW_INCARNATION_MAX] {
             backend
                 .udp_conn_state_store(

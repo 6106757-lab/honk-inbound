@@ -78,6 +78,11 @@ pub(crate) enum RemovalReason {
     /// Stateless token-zero UDP in either port-53 direction, regardless of payload.
     /// This reason exempts conn-state lifetime, not transport routing or DNS parsing.
     RawDnsEndpointRetired,
+    /// A token-zero owner without an incarnation was never published to
+    /// the kernel, so there are no conntrack entries to retire; only
+    /// userspace state is cleaned. The owner itself is the fact — a
+    /// published flow always carries a token or an incarnation.
+    NeverPublished,
     #[cfg(any(feature = "ebpf", test))]
     /// The flow was handed to the kernel; its terminal conn_state must remain.
     KernelHandoff,
@@ -374,17 +379,23 @@ impl UdpEndpointPool {
         };
         let owner = entry.owner();
         let stateless = owner.is_stateless(key.client_port, key.dst_port);
+        // The reason follows whether the owner carries a kernel identity,
+        // not the ports: a (0, None) owner was never published, so asking
+        // the worker to retire its conntrack entries would fail the batch.
+        let reason = if stateless {
+            RemovalReason::RawDnsEndpointRetired
+        } else if owner.token != 0 || owner.incarnation.is_some() {
+            RemovalReason::UserspaceEndpointRetired
+        } else {
+            RemovalReason::NeverPublished
+        };
         let conn_id = entry.retire(fence_peer);
         drop(entry);
         self.notify_removed(EndpointRemoval {
             client: SocketAddr::new(key.client_ip(), key.client_port),
             dst: SocketAddr::new(key.dst_ip(), key.dst_port),
             conn_id,
-            reason: if stateless {
-                RemovalReason::RawDnsEndpointRetired
-            } else {
-                RemovalReason::UserspaceEndpointRetired
-            },
+            reason,
             owner,
             generation,
         });
