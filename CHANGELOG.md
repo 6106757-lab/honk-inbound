@@ -15,6 +15,7 @@ Entries live in [changes/](changes/) until release.
 ### Fixed
 
 - Cap BBRv3 pacing rate and congestion window for the first 3 round trips, and bound controller-rate bursts by window/RTT (fork quinn 846b559d): the initial pacing rate derived from a 1ms-RTT assumption (~33 MB/s) no longer bursts small cellular buffers into handshake timeouts; the pacer's one-shot burst is also clamped to what the window and RTT allow (1 datagram on a cellular handshake, 10 on fast paths); after 3 rounds BBR paces from measured bandwidth exactly as upstream.
+- `direct(must)` UDP flows no longer show up in the panel: the shared UDP pipeline now honours the terminal bypass like the TCP listener does, so a proxy client's domestic direct traffic registers no tracker row.
 
 ### Internal
 
@@ -22,7 +23,7 @@ Entries live in [changes/](changes/) until release.
 - UDP reply delivery is now sink-based: the endpoint driver and the shared-source reply path take a reply sink that is either the ordinary anyfrom reply socket or a SOCKS5 ASSOCIATE relay socket with SOCKS5 datagram wrapping.
 - A SOCKS5 flow carries its relay socket on the UDP lease, so reply delivery skips anyfrom socket creation entirely.
 - SOCKS5 UDP ASSOCIATE is now only a send/receive window: datagrams go through the shared UDP pipeline (QUIC SNI sniffing, routing, dialing, tracking) instead of the parallel per-target flow table, and closing the control connection retires the association's pool flows.
-- SOCKS5 UDP flows without kernel conn state no longer crash the process on admission or retirement: model flows admit through the shared admission check and retire userspace-only.
+- SOCKS5 UDP flows without kernel conn state no longer crash the process on admission or retirement: model flows admit through the shared admission check, and retirement of a token-zero flow settles as missing when nothing was published instead of failing the whole batch; the same path retires legacy token-zero conn states.
 - The SOCKS5 UDP association no longer registers a session-level observation row: only per-flow rows from the shared pipeline appear in the panel, so no connection shows up with no rule and no bytes.
 
 ## [0.2.3-rc.1] - 2026-12-06
