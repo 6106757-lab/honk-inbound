@@ -960,6 +960,62 @@ mod tests {
         handle.udp_pool.remove(peer, target);
     }
 
+    /// A window flow is a model flow: its tuple never traversed the
+    /// datapath, so no kernel conn state exists for it. The shared
+    /// pipeline must admit it without kernel state and retire it
+    /// userspace-only when the association closes.
+    #[tokio::test]
+    async fn socks5_window_model_flow_admits_without_kernel_state() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"second"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert_eq!(
+            dials.load(Ordering::Relaxed),
+            1,
+            "second packet must reuse the flow, not redial"
+        );
+        end_associate(harness).await;
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer, target)
+        })
+        .await;
+        handle.udp_pool.remove(peer, target);
+    }
+
     /// The session row is only a close handle plus identity: it carries
     /// no routing, no domain and no byte counts of its own — those live
     /// on the per-flow tracker rows. A session that showed one flow's
