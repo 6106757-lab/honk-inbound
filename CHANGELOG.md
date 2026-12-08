@@ -6,6 +6,25 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.3-rc.2] - 2026-12-08
+
+### Changed
+
+- Point the embedded doona panel at v0.1.1 (176b2ce2).
+
+### Fixed
+
+- Cap BBRv3 pacing rate and congestion window for the first 3 round trips, and bound controller-rate bursts by window/RTT (fork quinn 846b559d): the initial pacing rate derived from a 1ms-RTT assumption (~33 MB/s) no longer bursts small cellular buffers into handshake timeouts; the pacer's one-shot burst is also clamped to what the window and RTT allow (1 datagram on a cellular handshake, 10 on fast paths); after 3 rounds BBR paces from measured bandwidth exactly as upstream.
+
+### Internal
+
+- Fix two connection-tracker tests to wait for the dial to complete before asserting the final proxy and chain values.
+- UDP reply delivery is now sink-based: the endpoint driver and the shared-source reply path take a reply sink that is either the ordinary anyfrom reply socket or a SOCKS5 ASSOCIATE relay socket with SOCKS5 datagram wrapping.
+- A SOCKS5 flow carries its relay socket on the UDP lease, so reply delivery skips anyfrom socket creation entirely.
+- SOCKS5 UDP ASSOCIATE is now only a send/receive window: datagrams go through the shared UDP pipeline (QUIC SNI sniffing, routing, dialing, tracking) instead of the parallel per-target flow table, and closing the control connection retires the association's pool flows.
+- SOCKS5 UDP flows without kernel conn state no longer crash the process on admission or retirement: model flows admit through the shared admission check and retire userspace-only.
+- The SOCKS5 UDP association no longer registers a session-level observation row: only per-flow rows from the shared pipeline appear in the panel, so no connection shows up with no rule and no bytes.
+
 ## [0.2.3-rc.1] - 2026-12-06
 
 ### Fixed
@@ -357,7 +376,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.2...HEAD
+[0.2.3-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...v0.2.3-rc.2
 [0.2.3-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.2...v0.2.3-rc.1
 [0.2.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.2
 [0.2.2-rc.5]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.4...v0.2.2-rc.5
