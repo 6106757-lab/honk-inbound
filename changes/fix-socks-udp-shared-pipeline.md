@@ -2,3 +2,4 @@ Internal
 
 - UDP reply delivery is now sink-based: the endpoint driver and the shared-source reply path take a reply sink that is either the ordinary anyfrom reply socket or a SOCKS5 ASSOCIATE relay socket with SOCKS5 datagram wrapping.
 - A SOCKS5 flow carries its relay socket on the UDP lease, so reply delivery skips anyfrom socket creation entirely.
+- SOCKS5 UDP ASSOCIATE is now only a send/receive window: datagrams go through the shared UDP pipeline (QUIC SNI sniffing, routing, dialing, tracking) instead of the parallel per-target flow table, and closing the control connection retires the association's pool flows.
