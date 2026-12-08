@@ -1168,20 +1168,15 @@ fn stateless_udp_retirement_has_no_kernel_flow_identity() {
 }
 
 #[test]
-fn unpublished_model_flow_retires_without_kernel_entries() {
-    // The reason follows whether the owner carries a kernel identity:
-    // a (0, None) model flow was never published, so its removal must
-    // not ask the worker to retire conntrack entries, while the same
-    // tuple with a kernel-captured incarnation still does.
-    for (owner, expected) in [
-        (
-            UdpFlowOwner::new(0, None).unwrap(),
-            RemovalReason::NeverPublished,
-        ),
-        (
-            UdpFlowOwner::new(0, Some(41)).unwrap(),
-            RemovalReason::UserspaceEndpointRetired,
-        ),
+fn token_zero_flow_retires_through_the_worker() {
+    // A (0, None) owner may still front a legacy token-zero conn state,
+    // and a model flow may have nothing published at all; the worker sends
+    // the keyed request either way and the shared retirement plan settles
+    // Missing when there is nothing to retire. The reason must not try to
+    // prove publication from the owner alone.
+    for owner in [
+        UdpFlowOwner::new(0, None).unwrap(),
+        UdpFlowOwner::new(0, Some(41)).unwrap(),
     ] {
         let pool = Arc::new(UdpEndpointPool::new());
         let stats = StatsManager::new();
@@ -1206,7 +1201,7 @@ fn unpublished_model_flow_retires_without_kernel_entries() {
         drop(lease);
         let removal = rx.try_recv().unwrap();
         assert_eq!(removal.owner, owner);
-        assert_eq!(removal.reason, expected);
+        assert_eq!(removal.reason, RemovalReason::UserspaceEndpointRetired);
         pool.finish_removal(&removal, true);
     }
 }
