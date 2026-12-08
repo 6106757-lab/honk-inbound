@@ -209,7 +209,7 @@ fn udp_admission_admits_token_zero_model_flow_without_kernel_state() {
 }
 
 #[test]
-#[ignore = "requires root and Linux 6.6+; run in the isolated VM gate"]
+#[ignore = "requires root and Linux 6.12+; run in the isolated VM gate"]
 fn retire_batch_accepts_token_zero_request_without_kernel_state() {
     let mut backend = retirement_fixture();
     let key = TuplesKey {
