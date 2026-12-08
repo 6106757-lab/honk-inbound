@@ -2664,6 +2664,124 @@ async fn socks5_lease_marker_skips_anyfrom_reply_socket_creation() {
     handle.udp_pool.remove(client2, target);
 }
 
+fn udp_direct_handle(must: bool) -> ControlPlaneHandle {
+    let mut config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+    config.global.nfqueue_enable = false;
+    config.global.dial_mode = "ip".into();
+    // Production config loading injects the built-in direct/block nodes
+    // into `config.nodes`; the test config builder does not, and without
+    // the direct node in the runtime registry its dial fails ("node is
+    // not in runtime generation") before any tracker row is registered.
+    config.ensure_builtin_nodes();
+    config
+        .routing
+        .rules
+        .push(honk_config::routing::RoutingRule {
+            name: "direct-test".into(),
+            condition: honk_config::routing::RoutingCondition {
+                ip: vec!["203.0.113.0/24".into()],
+                ..Default::default()
+            },
+            outbound: honk_config::routing::RoutingOutbound::Simple("direct".into()),
+            priority: 0,
+            must,
+            mark: 0,
+        });
+    // Build the handle like `udp_test_handle_with_reply_factory`, but with
+    // a real Direct handler too: `ProxyRegistry::new` is empty, and without
+    // a Direct entry the direct dial fails ("No handler for protocol
+    // Direct") before any tracker row is registered. The shared factory
+    // stays SOCKS5-only so the other UDP tests keep their mock registry.
+    let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
+    let mut registry = honk_outbound::proxy::ProxyRegistry::new();
+    let handler = Arc::new(UdpTestHandler {
+        mode: UdpTestMode::DnsResponse {
+            dials: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        },
+    });
+    registry.register(
+        honk_outbound::proxy::ProtocolEntry::new(
+            honk_config::types::NodeProtocol::Socks5,
+            handler.clone(),
+        )
+        .with_packet(handler),
+    );
+    let direct = Arc::new(honk_outbound::proxy::direct::DirectHandler::new());
+    registry.register(
+        honk_outbound::proxy::ProtocolEntry::new(
+            honk_config::types::NodeProtocol::Direct,
+            direct.clone(),
+        )
+        .with_packet(direct.clone())
+        .with_probeable(direct),
+    );
+    let mut control_plane = ControlPlane::new(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(registry),
+        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+        udp_test_forwarder(),
+    )
+    .unwrap();
+    control_plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
+        8,
+        Arc::new(UdpTestReplySocketFactory),
+    ));
+    let handle = control_plane.spawn_handle();
+    // The tracker only records rows while an API consumer is attached
+    // (production enables it when the clash API starts); without this the
+    // registration is a no-op and both cases below would pass vacuously.
+    handle.connection_tracker.enable();
+    handle
+}
+
+async fn serve_direct_udp(handle: &ControlPlaneHandle) {
+    // Reserve inline (like the SOCKS5 lease-marker tests) so a
+    // non-initializing reservation fails loudly instead of silently
+    // returning Ok with no flow served.
+    let slow_permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .unwrap();
+    let lease = match handle.udp_pool.reserve_or_enqueue(
+        addr("10.0.0.2:53000"),
+        addr("203.0.113.2:443"),
+        b"UDP test packet",
+        slow_permit,
+        &handle.stats,
+    ) {
+        crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("direct fixture must initialize"),
+    };
+    // The direct send fails in the sandbox (loopback UDP EPERM) after the
+    // tracker row is registered; only the row assertion matters here, so
+    // the serve outcome is deliberately ignored.
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle.serve_udp_connection(lease)).await;
+}
+
+#[tokio::test]
+async fn udp_direct_flow_registers_tracker_row() {
+    // Control case: a plain direct UDP flow gets a panel row.
+    let handle = udp_direct_handle(false);
+    serve_direct_udp(&handle).await;
+    assert_eq!(handle.connection_tracker.snapshot().len(), 1);
+    handle
+        .udp_pool
+        .remove(addr("10.0.0.2:53000"), addr("203.0.113.2:443"));
+}
+
+#[tokio::test]
+async fn udp_direct_must_flow_registers_no_tracker_row() {
+    // `direct(must)` is the terminal bypass: the flow still goes direct,
+    // but no panel row is registered, like the TCP mixed listener.
+    let handle = udp_direct_handle(true);
+    serve_direct_udp(&handle).await;
+    assert!(handle.connection_tracker.snapshot().is_empty());
+    handle
+        .udp_pool
+        .remove(addr("10.0.0.2:53000"), addr("203.0.113.2:443"));
+}
+
 #[tokio::test]
 async fn udp_init_lease_capacity_rejection_happens_before_route_or_send() {
     let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
