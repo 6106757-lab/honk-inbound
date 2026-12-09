@@ -3939,3 +3939,46 @@ async fn udp_endpoint_node_and_janitor_cleanup_notify_tracker_once() {
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
 }
+
+#[tokio::test]
+async fn udp_endpoint_janitor_reclaims_expired_ready_endpoint_with_live_reference() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay = make_addr("192.168.1.1", 1080);
+    let dst = make_addr("8.8.8.8", 53);
+    let client = make_addr("10.0.0.1", 12345);
+    let endpoint = commit_ready(
+        &pool,
+        client,
+        dst,
+        transport(proxy, relay),
+        relay,
+        JANITOR_NODE_ID,
+    );
+    endpoint.set_tracker("janitor-live-ref-tracker".to_owned());
+    // Deliberately do not release: the driver holds its reference while it
+    // lives, so ref_count stays 1. Expiry alone must reclaim the entry.
+    assert_eq!(endpoint.ref_count(), 1);
+    endpoint
+        .expires_at
+        .store(monotonic_nanos() - 1, Ordering::Relaxed);
+
+    assert_eq!(pool.janitor_cycle(), 1);
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
+        EndpointRemoval {
+            client,
+            dst,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: Some("janitor-live-ref-tracker".to_owned()),
+            reason: RemovalReason::RawDnsEndpointRetired,
+        }
+    );
+    assert!(matches!(
+        removed_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
