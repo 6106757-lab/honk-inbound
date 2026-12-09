@@ -6,6 +6,14 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.3-rc.3] - 2026-12-09
+
+### Fixed
+
+- A policy/group reload no longer re-downloads subscriptions: existing providers keep their refresh deadline, so a subscription that randomizes a node-identity field (e.g. MASQUE SNI) no longer produces new node IDs on every reload and the per-node latency history survives.
+- A subscription publication now sweeps latency right away: new node identities get a latency sample immediately instead of waiting for the next 300s latency tick.
+- The SOCKS (mixed) listener no longer kills idle long-lived TCP connections after 120s: the userspace relay idle watchdog is gone, so FCM/APNs push connections stay up under kernel TCP keepalive; the UDP 120s bookkeeping timeout is unchanged.
+
 ## [0.2.3-rc.2] - 2026-12-08
 
 ### Changed
@@ -377,7 +385,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.2...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.3...HEAD
+[0.2.3-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.2...v0.2.3-rc.3
 [0.2.3-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...v0.2.3-rc.2
 [0.2.3-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.2...v0.2.3-rc.1
 [0.2.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.2
