@@ -290,24 +290,24 @@ impl ControlPlaneHandle {
         // pre-resolved setups. Mark it verified so `dial_mode=domain` routes
         // by it. Staged (tproxy) leases never set it.
         let socks5_domain = lease.take_socks5_domain();
-        let (quic_domain, domain_verified, domain_verification) =
-            if quic_domain.is_none() && socks5_domain.is_some() {
-                let verification = if domain_verification == "not_required"
-                    || domain_verification == "failed"
-                {
+        let socks5_used = quic_domain.is_none() && socks5_domain.is_some();
+        let (quic_domain, domain_verified, domain_verification) = if socks5_used {
+            let verification =
+                if domain_verification == "not_required" || domain_verification == "failed" {
                     "socks5_header"
                 } else {
                     domain_verification
                 };
-                (socks5_domain, true, verification)
-            } else {
-                (quic_domain, domain_verified, domain_verification)
-            };
-        // Overwrite the input record left by udp_sniffed(): when the SOCKS5
-        // header supplied the domain, its source is a client mapping rather
-        // than a sniffed QUIC SNI. No-op for tproxy/SNI-driven flows.
+            (socks5_domain, true, verification)
+        } else {
+            (quic_domain, domain_verified, domain_verification)
+        };
+        // Only overwrite the input record left by udp_sniffed() when the
+        // SOCKS5 header actually supplied the routing domain: its source is
+        // a client mapping rather than a sniffed QUIC SNI. SNI-driven flows
+        // keep the QuicSni source recorded above.
         #[cfg(feature = "native-api")]
-        if quic_domain.is_some() {
+        if socks5_used {
             observation.udp_socks_domain(quic_domain.as_deref(), handoff.as_ref());
         }
 
