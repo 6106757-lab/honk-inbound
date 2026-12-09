@@ -6,6 +6,14 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.3-rc.4] - 2026-12-09
+
+### Fixed
+
+- SOCKS5 UDP flows with a QUIC SNI domain keep the SNI as their domain source instead of being relabeled as a client-supplied mapping.
+- The UDP endpoint pool janitor now reclaims expired ready endpoints even while their driver still holds a reference, so the 30s NAT timeout actually frees idle endpoints instead of waiting for the 120s driver timeout.
+- UDP endpoints that never receive a reply now retire after a short timeout instead of occupying the driver for the full 120s idle timeout.
+
 ## [0.2.3-rc.3] - 2026-12-09
 
 ### Fixed
@@ -385,7 +393,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.3...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.4...HEAD
+[0.2.3-rc.4]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.3...v0.2.3-rc.4
 [0.2.3-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.2...v0.2.3-rc.3
 [0.2.3-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...v0.2.3-rc.2
 [0.2.3-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.2...v0.2.3-rc.1
