@@ -296,7 +296,7 @@ impl AliveDialerSet {
         // between them must block (its `write()` waits for this `read()`), so
         // a stale ticket cannot write to a replaced node. Lock order matches
         // `register_node` (registered, then states).
-        let revived = self.record_probe_latency_state(ticket.node, domain, ipver, latency, false);
+        let revived = self.record_probe_latency_state(ticket.node, domain, ipver, latency);
         // Notifications run unlocked, as in `apply_probe_result`: the
         // callback below re-reads `registered`, which would deadlock under
         // this guard when a writer is queued.

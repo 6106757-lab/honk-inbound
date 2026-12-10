@@ -739,6 +739,11 @@ async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
 
     set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
+    assert!(!set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(set.is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V6));
+
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
+        .await;
 
     assert!(set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
     assert!(set.is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V6));
@@ -2080,11 +2085,17 @@ async fn test_probe_node_udp_failures_kill_udp_domains_only() {
     assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V6));
     assert!(set.has_udp_state(id(1)));
 
-    // A later success revives both UDP domains immediately.
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(10))));
     assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    assert!(set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4));
-    assert!(set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
+    for ipver in [IpVersion::V4, IpVersion::V6] {
+        assert!(!set.is_alive_for(id(1), ProbeDomain::DataUdp, ipver));
+        assert!(!set.is_alive_for(id(1), ProbeDomain::DnsUdp, ipver));
+    }
+    assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
+    for ipver in [IpVersion::V4, IpVersion::V6] {
+        assert!(set.is_alive_for(id(1), ProbeDomain::DataUdp, ipver));
+        assert!(set.is_alive_for(id(1), ProbeDomain::DnsUdp, ipver));
+    }
 }
 
 #[tokio::test]
@@ -4921,7 +4932,6 @@ fn wake_staleness_clears_only_when_a_probe_refreshes_the_data() {
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-        false,
     );
     assert!(!set.is_stale(c));
 }

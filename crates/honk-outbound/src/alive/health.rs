@@ -114,7 +114,11 @@ impl AliveDialerSet {
         ipver: IpVersion,
         latency: Duration,
     ) {
-        if self.record_probe_latency_state(node_id, domain, ipver, latency, true) {
+        // Test setup only: force the domain alive. Recovery needs two
+        // consecutive successes, so record the probe twice.
+        let revived = self.record_probe_latency_state(node_id, domain, ipver, latency);
+        let revived = self.record_probe_latency_state(node_id, domain, ipver, latency) || revived;
+        if revived {
             self.push_ebpf(node_id, domain, ipver, true);
         }
     }
@@ -368,7 +372,7 @@ impl AliveDialerSet {
         ipver: IpVersion,
         latency: Duration,
     ) {
-        if self.record_probe_latency_state(node_id, domain, ipver, latency, false) {
+        if self.record_probe_latency_state(node_id, domain, ipver, latency) {
             self.push_ebpf(node_id, domain, ipver, true);
         }
     }
@@ -379,40 +383,36 @@ impl AliveDialerSet {
         domain: ProbeDomain,
         ipver: IpVersion,
         latency: Duration,
-        immediate: bool,
     ) -> bool {
         let idx = alive_index(domain, ipver);
-        let revived = self.with_state(node_id, idx, |e| {
-            let was = e.alive;
-            if was || immediate {
+        let (revived, alive, progress) = self.with_state(node_id, idx, |e| {
+            if e.alive {
                 e.reset_on_success();
-                !was
+                (false, true, None)
             } else {
                 e.consecutive_successes += 1;
-                e.consecutive_failures = 0;
-                e.traffic_failures = 0;
                 if e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
-                    e.alive = true;
-                    e.stopped = false;
-                    e.cooldown_until = Instant::now();
-                    e.consecutive_successes = 0;
-                    true
+                    e.reset_on_success();
+                    (true, true, None)
                 } else {
-                    tracing::debug!(
-                        "Node '{}' recovery progress: {}/{} consecutive successes (domain={:?}, ipver={:?})",
-                        node_id,
-                        e.consecutive_successes,
-                        RECOVERY_SUCCESSES_NEEDED,
-                        domain,
-                        ipver,
-                    );
-                    false
+                    e.consecutive_failures = 0;
+                    e.traffic_failures = 0;
+                    e.cooldown_until = Instant::now();
+                    (false, false, Some(e.consecutive_successes))
                 }
             }
         });
-        if (!immediate || latency > Duration::ZERO)
-            && (revived || self.read_state(node_id, idx).alive)
-        {
+        if let Some(successes) = progress {
+            tracing::debug!(
+                "Node '{}' recovery progress: {}/{} consecutive successes (domain={:?}, ipver={:?})",
+                node_id,
+                successes,
+                RECOVERY_SUCCESSES_NEEDED,
+                domain,
+                ipver,
+            );
+        }
+        if alive {
             self.get_or_create_collection(node_id, idx)
                 .mark_available(latency);
         }
