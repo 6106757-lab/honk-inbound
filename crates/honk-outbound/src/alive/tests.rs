@@ -508,6 +508,30 @@ fn test_alive_set_per_protocol() {
 }
 
 #[test]
+fn tcp_alive_any_measured_reports_only_measured_tcp_families() {
+    let set = AliveDialerSet::new();
+    let node = id(2);
+    // Never probed: optimistic, matching mihomo's default.
+    assert!(set.tcp_alive_any_measured(node));
+
+    // An IPv4-only node never gets a V6 result, so V4 alone decides.
+    set.report_unavailable_forced(node, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(!set.tcp_alive_any_measured(node));
+    set.report_available_traffic(node, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(set.tcp_alive_any_measured(node));
+
+    // Dual-stack: one dead family does not hide the live one.
+    let dual = id(3);
+    set.report_available_traffic(dual, ProbeDomain::Tcp, IpVersion::V4);
+    set.report_unavailable_forced(dual, ProbeDomain::Tcp, IpVersion::V6);
+    assert!(set.tcp_alive_any_measured(dual));
+
+    // Both families dead reads dead.
+    set.report_unavailable_forced(dual, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(!set.tcp_alive_any_measured(dual));
+}
+
+#[test]
 fn available_traffic_fast_path_preserves_clean_state_and_resets_dirty_state() {
     let set = AliveDialerSet::new();
     let node = id(9);
