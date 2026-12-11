@@ -77,6 +77,11 @@ impl TlsOptions {
         self.enabled || matches!(self.effective_reality_public_key(), Ok(Some(_)))
     }
 
+    /// ECH is enabled with no static config: discover via DNS HTTPS RR.
+    pub fn uses_ech_discovery(&self) -> bool {
+        self.ech_enabled && self.ech_config.is_none() && self.ech_config_path.is_none()
+    }
+
     pub(super) fn check_xhttp_alpn(&self) -> Result<(), &'static str> {
         // XHTTP needs h2 on the offer; other protocols may ride along.
         // Duplicates are not canonical: admission rejects them, and

@@ -1769,6 +1769,7 @@ dependencies = [
  "smoltcp",
  "socket2",
  "stats_alloc",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-boring",

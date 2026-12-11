@@ -192,13 +192,16 @@ fn move_credential_strings(
 }
 
 #[cfg(test)]
+mod ech_tests;
+
+#[cfg(test)]
 mod tests {
     use honk_config::node::{VlessMultiplex, VlessUdpEncoding};
     use honk_config::types::NodeProtocol;
 
     use super::*;
 
-    fn json(input: &str) -> Value {
+    pub(super) fn json(input: &str) -> Value {
         serde_yaml::from_str(input).unwrap()
     }
 
