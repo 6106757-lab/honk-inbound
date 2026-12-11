@@ -1178,7 +1178,7 @@ WebSocket 升级也可以改用 `?token=<percent-encoded-secret>`。honk 会先�
 | GET | `/configs` | 返回当前模式、已实现的 Clash 兼容配置快照，以及 `honk-diagnostics` 下当前配置的安全诊断。 |
 | PUT | `/configs` | 兼容性 no-op；接受请求并返回 `204 No Content`。 |
 | PATCH | `/configs` | 将 `mode` 设为 `Rule`、`Global` 或 `Direct`；匹配不区分大小写。 |
-| GET | `/proxies` | 返回所有节点和组，以及合成的 `GLOBAL` Selector。 |
+| GET | `/proxies` | 返回所有节点和组，以及合成的 `GLOBAL` Selector。节点对象包含布尔值 `alive`：它表示已有测量结果的地址族的 TCP 健康状态，未测量的节点为 `false`，单栈节点反映其唯一地址族。 |
 | GET | `/proxies/{name}` | 返回一个节点、组或 `GLOBAL` Selector。 |
 | PUT | `/proxies/{name}` | 用 `{"name":"member"}` 选择 Selector 组的直接成员；也可修改合成的 `GLOBAL` Selector。包括 Score 在内的自动组会拒绝写入。 |
 | GET | `/proxies/{name}/delay` | 使用调用方的 `?url=`，对节点或组执行按需代理延迟测试。已预热的传输会复用；每个尚未预热的可复用会话或 QUIC 客户端都会先在临时运行时中预热，再开始计时。 |
