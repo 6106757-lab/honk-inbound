@@ -1,0 +1,1 @@
+- test: cover UDP health recovery hysteresis over real sockets (two consecutive probe successes to revive)
