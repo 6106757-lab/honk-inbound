@@ -532,3 +532,27 @@ async fn a_named_detour_must_be_bound_for_quic_too() {
         .to_string();
     assert!(error.contains("is not bound in this generation"), "{error}");
 }
+
+#[tokio::test]
+async fn ipv6_share_link_uses_unbracketed_server_name() {
+    let node = Node::from_share_link(&format!(
+        "tuic://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/"
+    ))
+    .unwrap();
+    assert_eq!(node.host(), "[2001:db8::1]");
+    let client = TuicHandler::new()
+        .build_client(&node, None, None)
+        .await
+        .unwrap();
+    assert_eq!(client.quic.server_name, "2001:db8::1");
+
+    let sni_node = Node::from_share_link(&format!(
+        "tuic://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/?sni=edge.example"
+    ))
+    .unwrap();
+    let sni_client = TuicHandler::new()
+        .build_client(&sni_node, None, None)
+        .await
+        .unwrap();
+    assert_eq!(sni_client.quic.server_name, "edge.example");
+}
