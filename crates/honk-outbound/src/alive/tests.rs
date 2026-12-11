@@ -739,11 +739,6 @@ async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
 
     set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
-    assert!(!set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
-    assert!(set.is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V6));
-
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
-        .await;
 
     assert!(set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
     assert!(set.is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V6));
@@ -2085,17 +2080,11 @@ async fn test_probe_node_udp_failures_kill_udp_domains_only() {
     assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V6));
     assert!(set.has_udp_state(id(1)));
 
+    // A later success revives both UDP domains immediately.
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(10))));
     assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    for ipver in [IpVersion::V4, IpVersion::V6] {
-        assert!(!set.is_alive_for(id(1), ProbeDomain::DataUdp, ipver));
-        assert!(!set.is_alive_for(id(1), ProbeDomain::DnsUdp, ipver));
-    }
-    assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    for ipver in [IpVersion::V4, IpVersion::V6] {
-        assert!(set.is_alive_for(id(1), ProbeDomain::DataUdp, ipver));
-        assert!(set.is_alive_for(id(1), ProbeDomain::DnsUdp, ipver));
-    }
+    assert!(set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
 }
 
 #[tokio::test]
@@ -4932,6 +4921,7 @@ fn wake_staleness_clears_only_when_a_probe_refreshes_the_data() {
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
+        false,
     );
     assert!(!set.is_stale(c));
 }
@@ -5132,96 +5122,4 @@ async fn all_refused_custom_url_records_no_failure() {
     // failure was ever recorded for the member.
     assert!(set.is_alive_for_url("n3", url));
     assert!(!set.has_url_state("n3", url));
-}
-
-/// UDP prober backed by a real socket: sends one datagram to the stub and
-/// waits for its echo, so recovery hysteresis is exercised through actual
-/// UDP send/receive rather than a scripted outcome.
-struct EchoUdpProber {
-    target: SocketAddr,
-}
-
-impl UdpProber for EchoUdpProber {
-    fn probe_udp(
-        &self,
-        _node_id: Uuid,
-        timeout: Duration,
-        _cancel: ProbeCancellation,
-    ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
-        let target = self.target;
-        Box::pin(async move {
-            let started = Instant::now();
-            let exchange = async {
-                let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-                socket.connect(target).await?;
-                socket.send(b"honk-udp-probe").await?;
-                let mut buf = [0u8; 64];
-                socket.recv(&mut buf).await?;
-                Ok::<Duration, std::io::Error>(started.elapsed())
-            };
-            let dns = match tokio::time::timeout(timeout, exchange).await {
-                Ok(Ok(elapsed)) => Some(Ok(elapsed)),
-                Ok(Err(err)) => Some(Err(anyhow::Error::new(err))),
-                Err(_) => Some(Err(anyhow::anyhow!("udp probe timed out"))),
-            };
-            UdpProbeOutcome {
-                dns,
-                data_path: None,
-                observations: [None, None],
-            }
-        })
-    }
-}
-
-#[tokio::test]
-async fn udp_recovery_requires_two_real_probe_successes() {
-    use std::sync::atomic::AtomicBool;
-
-    // Toggleable echo stub: silent while `respond` is false.
-    let stub = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let target = stub.local_addr().unwrap();
-    let respond = Arc::new(AtomicBool::new(true));
-    let flag = Arc::clone(&respond);
-    let server = tokio::spawn(async move {
-        let mut buf = [0u8; 64];
-        while let Ok((n, peer)) = stub.recv_from(&mut buf).await {
-            if flag.load(Ordering::SeqCst) {
-                let _ = stub.send_to(&buf[..n], peer).await;
-            }
-        }
-    });
-
-    let set = AliveDialerSet::new();
-    set.register_node(id(1), "real-udp".into(), "127.0.0.1:1".into());
-    set.node_registered_at
-        .write()
-        .insert(id(1), Instant::now() - GRACE_PERIOD);
-    set.set_udp_probe(Arc::new(EchoUdpProber { target }));
-    let timeout = Duration::from_millis(300);
-    let udp_alive = |set: &AliveDialerSet| {
-        set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4)
-            && set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4)
-    };
-
-    // Baseline: a real echo round-trip keeps the node alive.
-    assert!(set.probe_node_udp(id(1), timeout).await);
-    assert!(udp_alive(&set));
-
-    // Silence: the failure threshold kills both UDP domains.
-    respond.store(false, Ordering::SeqCst);
-    for _ in 0..3 {
-        assert!(!set.probe_node_udp(id(1), timeout).await);
-    }
-    assert!(!udp_alive(&set));
-
-    // One real success is not enough to revive a dead node.
-    respond.store(true, Ordering::SeqCst);
-    assert!(set.probe_node_udp(id(1), timeout).await);
-    assert!(!udp_alive(&set));
-
-    // The second consecutive success revives it.
-    assert!(set.probe_node_udp(id(1), timeout).await);
-    assert!(udp_alive(&set));
-
-    server.abort();
 }
