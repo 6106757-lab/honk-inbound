@@ -63,7 +63,7 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
                 death_called.store(true, Ordering::Relaxed);
                 callback_pool.remove_by_node(node);
             })));
-            for _ in 0..49 {
+            for _ in 0..2 {
                 alive.report_unavailable_traffic(
                     TEST_NODE_ID,
                     honk_outbound::alive::ProbeDomain::DataUdp,

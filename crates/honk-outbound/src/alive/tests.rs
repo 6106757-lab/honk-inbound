@@ -622,6 +622,29 @@ fn test_traffic_failures_ignored_during_grace() {
     );
 }
 
+/// Three consecutive real-traffic failures isolate a node in every domain;
+/// a success in between resets the streak, and one probe success revives it.
+#[test]
+fn test_traffic_failures_isolate_after_three() {
+    for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        let set = AliveDialerSet::new();
+        // Unregistered → outside the grace period, failures count immediately.
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+        // A success breaks the streak.
+        set.report_available_traffic(id(1), domain, IpVersion::V4);
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
+        // Recovery is the health check's job: one probe success revives.
+        set.record_probe_latency(id(1), domain, IpVersion::V4, Duration::from_millis(5));
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+    }
+}
+
 #[test]
 fn test_probe_cooldown_backoff() {
     let set = AliveDialerSet::new();
@@ -2199,10 +2222,7 @@ fn test_stopped_node_probes_on_slow_cadence_and_recovers() {
     }
     assert!(set.should_probe(id(1), idx_domain, IpVersion::V4));
 
-    // Recovery hysteresis still applies: two consecutive successes revive
-    // the node and clear the stopped flag.
-    set.record_probe_latency(id(1), idx_domain, IpVersion::V4, Duration::from_millis(50));
-    assert!(!set.is_alive_for(id(1), idx_domain, IpVersion::V4));
+    // One successful probe revives the node and clears the stopped flag.
     set.record_probe_latency(id(1), idx_domain, IpVersion::V4, Duration::from_millis(50));
     assert!(set.is_alive_for(id(1), idx_domain, IpVersion::V4));
     assert!(!set.is_probe_stopped(id(1), idx_domain, IpVersion::V4));
@@ -4921,7 +4941,6 @@ fn wake_staleness_clears_only_when_a_probe_refreshes_the_data() {
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-        false,
     );
     assert!(!set.is_stale(c));
 }
