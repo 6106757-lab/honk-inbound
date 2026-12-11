@@ -268,6 +268,14 @@ pub fn try_probe_runtime(
         Some(runtime) => Ok((runtime, None)),
         None => {
             let guard = generation.ephemeral_guarded_after_admission(node);
+            // The throwaway runtime stands in for the generation runtime, so
+            // it inherits the node's detour binding: session warm-up reads
+            // `runtime.detour()`, and without the binding a node that only
+            // dials through its front would warm up on a direct dial and
+            // fail the probe.
+            if let Some(detour) = generation.detour_for(node.id) {
+                guard.runtime().bind_detour(detour);
+            }
             Ok((guard.runtime(), Some(guard)))
         }
     }
