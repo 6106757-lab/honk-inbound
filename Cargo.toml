@@ -147,6 +147,7 @@ nix = { version = "0.31", features = [
     "mount",
     "resource",
     "zerocopy",
+    "poll",
 ] }
 pin-project-lite = "0.2"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
