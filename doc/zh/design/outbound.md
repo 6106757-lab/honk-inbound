@@ -816,11 +816,17 @@ QPACK，以及认证所需的 HEADERS 处理。它不得宣告
 
 Hysteria2 沿用 sing-quic 的惰性 TCP 建立方式：打开双向流后拨号即返回；首次写入合并请求与载荷，首次读取校验并移除响应，从而节省一次 RTT。
 
-`salamander.rs` 实现自包含的 Salamander 混淆，在每个 wire datagram 前加 8 字节随机 salt，并用
-重复的 `BLAKE2b-256(password || salt)` 与 payload 做 XOR。client 端口
-跳跃（`hy2_port_hopping`/`hy2_hop_interval`）从第一次发送起就选择配置的目标端口。服务端必须把该端口范围 DNAT
-到 listener。接收 metadata 把回包源端口重写为 nominal remote 端口，
-使 QUIC 只看到一个稳定 peer。
+`salamander.rs` 配合 `salamander/linux.rs` 实现自包含的 Salamander 混淆与批量 UDP I/O：
+在每个 wire datagram 前加 8 字节随机 salt，并用重复的 `BLAKE2b-256(password || salt)`
+与 payload 做 XOR。client 端口跳跃（`hy2_port_hopping`/`hy2_hop_interval`）从第一次发送起
+按出站批次选择配置的目标端口（未开启跳端口时不加锁）。服务端必须把该端口范围 DNAT
+到 listener。接收 metadata 把回包源端口重写为 nominal remote 端口，使 QUIC 只看到一个
+稳定 peer。在 Linux 上，`salamander/linux.rs` 通过临时探针 socket 初始化
+`quinn::udp::UdpSocketState`（保持流量 socket 原有分片与 mark 选项不变），提供
+`recvmmsg` 批量接收与受 16 个 segment 和 65,507 字节双重上限约束的 GSO `sendmsg`
+发送，在运行时 GSO 或 `recvmmsg` 失败时锁存降级为单包 I/O 并记一次 warning。共享的
+`quic/defrag.rs` 直接把重组结果拷入调用方接收缓冲：单片 `Bytes` 保持零拷贝，多片在
+入表时转为紧凑自有缓冲，避免共享接收 slab 绕过单会话内存上限。
 
 quinn 的 1.25 MiB 窗口使 stream 在 100 ms RTT 下约受限于 12.5 MB/s。connection window 也限制内存；处理缓慢的接收方会缓冲约三倍于 connection window 的数据。它从 8 MiB 起步，honk 的 quinn fork（`TransportConfig::receive_window_autotune`）按 quic-go 的方式增长：一个 epoch 内应用读走超过半个窗口、且读走该比例耗时少于 `4 × 比例 × RTT` 时翻倍，上限取 32 MiB 与配置窗口中较大者。增长只由应用实际读走的字节驱动，处理缓慢的接收方不会放大窗口，窗口也不会缩小。可用 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window` 与 hy2 `hy2_init_*` 覆盖默认值。
 

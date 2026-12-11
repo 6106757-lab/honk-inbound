@@ -131,7 +131,7 @@ Node 模型包含下列字段。分享链接从协议方案、用户信息、地
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | null | Hysteria2 `mport` 列表与 `mhop` 秒数；默认间隔为 30 秒；配置值的下限为 5 秒 |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | null | Hysteria2 QUIC 接收窗口；有效默认值为 8 MiB / 8 MiB，应用读取足够快时 conn 窗口自动增长至最多 32 MiB（conn 窗口同时是每连接内存预算，慢消费者最多缓冲约 3 倍该值） |
 | `hy2_disable_mtu_discovery` | bool? | null | Hysteria2 `disablePathMTUDiscovery` |
-| `quic_mtu` | u16? | null | 来自 `mtu` 的 QUIC UDP 载荷大小。通告的接收大小默认 1252，范围为 1200–65527。发送 MTU 从 1200 开始，通过路径 MTU 发现增长。显式 `mtu` 同时设置初始发送 MTU 和发现上限。大于 1252 时在常规套接字上启用 GSO，但不包括 Hysteria2 混淆/跳端口套接字。`HONK_QUIC_GSO=0` 强制关闭 GSO。 |
+| `quic_mtu` | u16? | null | 来自 `mtu` 的 QUIC UDP 载荷大小。通告的接收大小默认 1252，范围为 1200–65527。发送 MTU 从 1200 开始，通过路径 MTU 发现增长。显式 `mtu` 同时设置初始发送 MTU 和发现上限。大于 1252 时在常规套接字上启用 GSO；在 Linux 上也对 Hysteria2 混淆和跳端口套接字启用 GSO（受最多 16 个 segment 和 65,507 字节 UDP 批量上限双重限制，不支持时自动回退为单包发送）。`HONK_QUIC_GSO=0` 强制关闭 GSO。 |
 | `tls_pin_sha256` | string? | null | 来自 `pinSHA256` 或 `pin_sha256` 的叶证书 SHA-256 pin |
 | `tuic_uuid` / `tuic_password` | string? | null | TUIC 凭据；扁平字段须与别名 `username` / `password` 一致 |
 | `tuic_congestion` / `tuic_alpn` | string? | null | TUIC `congestion_control` 与逗号分隔的 `alpn` |
