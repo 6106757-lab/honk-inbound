@@ -224,16 +224,15 @@ const fn probe_failure_threshold(domain: ProbeDomain) -> u32 {
 }
 
 /// Returns the failure threshold for traffic-based health checks.
-/// Matches Go thresholds:
-///   TCP traffic = 10 (balance fast discovery with noise resilience)
-///   UDP Data traffic = 50 (protect long-lived UDP flows from transient flips)
-///   DNS UDP traffic = 3 (DNS failures from real user traffic)
-const fn traffic_failure_threshold(domain: ProbeDomain) -> u32 {
-    match domain {
-        ProbeDomain::Tcp => 10,
-        ProbeDomain::DnsUdp => 3,
-        ProbeDomain::DataUdp => 50,
-    }
+///
+/// Three consecutive real-traffic failures with no success in between
+/// isolate the node (alive = false) in every domain: one or two failures
+/// can be a transient glitch or a target-side reset, and any success
+/// resets the streak, so a healthy node never accumulates to three.
+/// Recovery is left to the health-check probe, whose first success
+/// revives the node.
+const fn traffic_failure_threshold(_domain: ProbeDomain) -> u32 {
+    3
 }
 
 #[derive(Debug, Clone)]
