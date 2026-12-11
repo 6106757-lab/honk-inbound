@@ -232,6 +232,39 @@ fn try_probe_runtime_reuses_only_warm_or_stateless_nodes() {
 }
 
 #[test]
+fn try_probe_runtime_ephemeral_inherits_node_detour() {
+    use crate::proxy::ProxyRegistry;
+    use crate::proxy::detour::DetourPath;
+
+    let front = reusable_node("front", NodeProtocol::Trojan);
+    let mut back = reusable_node("back", NodeProtocol::AnyTLS);
+    back.detour = Some("front".into());
+    back.id = back.derive_id();
+    let generation = Arc::new(
+        crate::runtime::OutboundRuntimeRegistry::build(&[front.clone(), back.clone()]).unwrap(),
+    );
+    let path = Arc::new(DetourPath::new(
+        Arc::new(ProxyRegistry::new()),
+        Arc::clone(&generation),
+        front.id,
+        NodeProtocol::Trojan,
+    ));
+    assert!(generation.bind_detour(back.id, Arc::clone(&path)));
+
+    // Cold session node: the probe gets a throwaway runtime, which must
+    // carry the node's detour binding or session warm-up dials direct.
+    let (runtime, guard) =
+        try_probe_runtime(&generation, &back, crate::proxy::WarmRequirement::Session).unwrap();
+    assert!(guard.is_some());
+    assert!(Arc::ptr_eq(&runtime.detour().unwrap(), &path));
+
+    let (runtime, guard) =
+        try_probe_runtime(&generation, &front, crate::proxy::WarmRequirement::Session).unwrap();
+    assert!(guard.is_none());
+    assert!(runtime.detour().is_none());
+}
+
+#[test]
 fn vless_probe_runtime_keeps_cold_udp_pool_ephemeral_without_penalizing_tcp() {
     use std::num::NonZeroU16;
 
