@@ -1288,7 +1288,7 @@ The table follows the router in `crates/honk-core/src/clash_api.rs`.
 | GET | `/configs` | Return the current mode, the implemented Clash-compatible configuration snapshot, and safe active-generation diagnostics under `honk-diagnostics`. |
 | PUT | `/configs` | Compatibility no-op; accepts the request and returns `204 No Content`. |
 | PATCH | `/configs` | Set `mode` to `Rule`, `Global`, or `Direct`; matching is case-insensitive. |
-| GET | `/proxies` | Return every node and group plus the synthetic `GLOBAL` selector. |
+| GET | `/proxies` | Return every node and group plus the synthetic `GLOBAL` selector. Node objects include boolean `alive`: the TCP health of the address families that have a measured result, so an unmeasured node is `false` and a single-stack node reflects its one family. |
 | GET | `/proxies/{name}` | Return one node, group, or `GLOBAL` selector. |
 | PUT | `/proxies/{name}` | Select a direct member of a Selector group with `{"name":"member"}`; also mutates the synthetic `GLOBAL` selector. Automatic groups, including Score, reject writes. |
 | GET | `/proxies/{name}/delay` | Run an on-demand proxied delay test against the caller's `?url=` for a node or group. Already-warm transports are reused; every cold reusable session or QUIC client is warmed in a throwaway runtime before timing. |

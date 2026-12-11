@@ -241,8 +241,11 @@ Supported spelling aliases normalize before node identity is derived.
 | Protocol | Imported options |
 | --- | --- |
 | Hysteria2 | `password`/`auth`; `obfs: salamander` with `obfs-password`; upload/download bandwidth; `ports`/`mport`/`port-hopping`/`port_hopping` hopping ranges; `hop-interval`/`mhop`; receive windows; MTU and MTU-discovery settings. |
-| TUIC | UUID/password, congestion control, ALPN, receive windows, MTU. |
+| TUIC | UUID/password, congestion control, ALPN, receive windows, MTU and MTU-discovery settings. |
+| Juicity | UUID/password, MTU and MTU-discovery settings. |
 | AnyTLS | `idle-session-check-interval`, `idle-session-timeout`, `min-idle-session`. |
+
+Hysteria2, TUIC, and Juicity accept `disable-mtu-discovery`, `disable_mtu_discovery`, `disable-path-mtu-discovery`, `disable_path_mtu_discovery`, and `disablePathMTUDiscovery` in Clash entries and client records. Supplied aliases must agree; records also accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` (ASCII case-insensitive), while empty, invalid, or disagreeing values reject the record. Sing-box entries accept one boolean `disable_path_mtu_discovery` or `disable_mtu_discovery` key; supplying both or a non-boolean rejects the entry.
 
 Explicit disabled feature blocks are treated as disabled, not as unsupported active features. `udp: true` is accepted for intrinsically UDP-capable protocols, including VMess, which carries UDP with command-UDP. An explicit UDP restriction is rejected where the node model cannot preserve it.
 

@@ -241,8 +241,11 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 | 协议 | 导入的选项 |
 | --- | --- |
 | Hysteria2 | `password`/`auth`，以及 `obfs: salamander` 与 `obfs-password`。支持上传/下载带宽、`ports`/`mport`/`port-hopping`/`port_hopping` 跳跃端口范围、`hop-interval`/`mhop`、接收窗口、MTU 与 MTU 发现设置。 |
-| TUIC | UUID/密码、拥塞控制、ALPN、接收窗口、MTU。 |
+| TUIC | UUID/密码、拥塞控制、ALPN、接收窗口、MTU 与 MTU 发现设置。 |
+| Juicity | UUID/密码、MTU 与 MTU 发现设置。 |
 | AnyTLS | `idle-session-check-interval`、`idle-session-timeout`、`min-idle-session`。 |
+
+Hysteria2、TUIC 和 Juicity 在 Clash 条目与 client records 中接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery` 和 `disablePathMTUDiscovery`。同时提供的别名必须一致；records 还接受 `1`/`true`/`yes`/`on` 与 `0`/`false`/`no`/`off`（ASCII 大小写不敏感），空值、无效值或不一致的值会拒绝该 record。Sing-box 条目接受一个布尔型 `disable_path_mtu_discovery` 或 `disable_mtu_discovery` 键；同时提供两者或使用非布尔值会拒绝条目。
 
 显式关闭的功能块按禁用处理，不会误判为启用未支持功能。原生支持 UDP 的协议接受 `udp: true`，包括使用 command-UDP 承载 UDP 的 VMess。节点模型无法保留显式 UDP 限制时会拒绝导入。
 
