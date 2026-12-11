@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::tls::TlsFingerprint;
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
+use anyhow::Context as _;
 use boring::aead::{AeadCtx, Algorithm as AeadAlgorithm};
 use boring::error::ErrorStack;
 use boring::pkey::{PKey, Public};
@@ -526,8 +527,8 @@ pub struct BoringQuicOptions {
     pub skip_cert_verify: bool,
     /// TLS ClientHello fingerprint for this endpoint.
     pub fingerprint: TlsFingerprint,
-    /// Static ECHConfigList; ECH GREASE applies when the fingerprint is
-    /// Chromium and no list is set.
+    /// Static ECHConfigList; when the fingerprint is Chromium, ECH GREASE
+    /// applies if no supported ECHConfig is selected.
     pub ech_config_list: Option<Arc<Vec<u8>>>,
     /// pinSHA256 leaf-certificate fingerprint; replaces PKI and hostname
     /// verification when set.
@@ -598,6 +599,10 @@ impl BoringQuicClientConfig {
             endpoint_public_key,
             ticket_key,
         } = options;
+        if let Some(list) = &ech_config_list {
+            honk_config::node::validate_ech_config_list(list)
+                .map_err(|msg| anyhow::anyhow!("invalid ECHConfigList: {msg}"))?;
+        }
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
         // QUIC mandates TLS 1.3.
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
@@ -647,8 +652,16 @@ impl BoringQuicClientConfig {
             boring_sys::SSL_CTX_sess_set_new_cb(builder.as_ptr(), Some(on_new_session_cb));
         }
 
+        let ctx = builder.build();
+        if let Some(list) = &ech_config_list {
+            let mut probe = Ssl::new(&ctx).context("SSL_new failed for ECH validation")?;
+            probe
+                .set_ech_config_list(list)
+                .context("invalid ECHConfigList")?;
+        }
+
         Ok(Self {
-            ctx: builder.build(),
+            ctx,
             alpn_wire,
             fingerprint,
             ech_config_list,
@@ -722,16 +735,15 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
             ssl.set_permute_extensions(true);
             crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint)
                 .expect("SSL_set1_client_key_shares");
+            // BoringSSL sends ECH GREASE only when no supported ECHConfig is selected.
+            ssl.set_enable_ech_grease(true);
         } else if self.fingerprint != crate::tls::TlsFingerprint::Plain {
             crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint)
                 .expect("SSL_set1_client_key_shares");
         }
-        match &self.ech_config_list {
-            Some(list) => ssl
-                .set_ech_config_list(list)
-                .expect("invalid ECHConfigList"),
-            None if self.fingerprint.is_chromium() => ssl.set_enable_ech_grease(true),
-            None => {}
+        if let Some(list) = &self.ech_config_list {
+            ssl.set_ech_config_list(list)
+                .expect("ECHConfigList validated in BoringQuicClientConfig::new");
         }
 
         let ok = unsafe { boring_sys::SSL_set_quic_method(ssl.as_ptr(), &QUIC_METHOD) };
@@ -1091,3 +1103,6 @@ impl Session for BoringQuicSession {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ech_tests;

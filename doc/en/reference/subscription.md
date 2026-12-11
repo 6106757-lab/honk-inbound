@@ -208,7 +208,7 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines are ignored without node warnings. Every remaining line is parsed by `Node::from_share_link`; unsupported or malformed lines are skipped with a warning. Share links with a non-empty proxy plugin are also skipped because honk does not execute plugins. The body is rejected when it contains no supported node URI, including metadata-only bodies. See the [node reference](./nodes.md) for canonical share-link fields and protocols.
+Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines are ignored without node warnings. Every remaining line is parsed by `Node::from_share_link`; unsupported or malformed lines are skipped with a warning; malformed or unsupported ECH entries (such as invalid Base64/RFC 9849 payloads, conflicting ECH query parameters, or unsupported `ech=` resolver URLs) are skipped individually (`malformed-subscription-entry`) without rejecting healthy siblings in the same subscription. Share links with a non-empty proxy plugin are also skipped because honk does not execute plugins. The body is rejected when it contains no supported node URI, including metadata-only bodies. See the [node reference](./nodes.md) for canonical share-link fields and protocols.
 
 ### Clash YAML and JSON
 
@@ -232,6 +232,7 @@ Accepted `type` values are `socks5`, `ss`/`shadowsocks`, `trojan`, `vmess`, `vle
 | `skip-cert-verify`, `skip_cert_verify`, `insecure` | `skip_cert_verify` | Native booleans; supplied aliases must agree. |
 | `fingerprint`, `pin-sha256`, `pin_sha256` | `tls_pin_sha256` | Leaf-certificate SHA-256 pin (hex; colons and whitespace ignored) that replaces PKI and hostname verification. All TLS protocols import Clash's `fingerprint`; a protocol without TLS skips the entry. Supplied aliases must agree. |
 | `alpn` | `tls_alpn` | Ordered string list (or comma-separated string) for raw-TCP TLS; XHTTP accepts only H2 and normalizes omission to `["h2"]`. QUIC retains the protocol-specific rules below. |
+| `ech-opts` | `ech_enabled`, `ech_config` | Mapping with boolean `enable`, optional static Base64 `config` (omitted or empty enables DNS discovery), and `query-server-name`. Disabled or null blocks are ignored even on non-TLS protocols. Active `enable: true` rejects non-TLS protocols, unknown active subkeys, and discovery-only `query-server-name` (`unsupported-subscription-entry`; static `config` takes precedence over `query-server-name`), and rejects `tls: false` or malformed types/`config` (`malformed-subscription-entry`). |
 
 #### Protocol-specific options
 
@@ -348,6 +349,7 @@ TLS/SNI, REALITY, WebSocket/gRPC (including non-`Host` upgrade headers), VLESS p
 | VLESS without an enabled H2MUX/UoT wrapper or explicit `packet_encoding` selecting another path | Single XUDP with UDP permitted. This is a sing-box import default, not the global meaning of Auto. |
 | Empty or omitted gRPC service name | Retain sing-box's empty service, not honk's `GunService` default. |
 | Hysteria2 `server_ports` without `server_port` | Use the first hopping port as the nominal endpoint. |
+| `tls.ech` | Object with boolean `enabled`, optional `config` (single `-----BEGIN ECH CONFIGS-----` PEM string or line array; omitted or empty enables DNS discovery), `config_path`, and `query_server_name`. Inactive blocks (`enabled` absent, `null`, or `false`) are ignored. `tls.enabled: false` with active `ech.enabled: true`, active `config_path`, discovery-only `query_server_name` (static `config` takes precedence), non-`ECH CONFIGS` / multi-block / header-bearing / trailing-garbage PEM, invalid Base64/RFC 9849 payloads, and unknown active ECH subfields skip the entry with `malformed-subscription-entry`. |
 | Per-node uTLS fingerprint hint | Does not override honk's process-wide TLS selection. |
 
 Unsupported chaining, wire features, and authentication requirements are not silently discarded.

@@ -208,7 +208,7 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-空行、注释和 Shadowrocket 的 `REMARKS=` / `STATUS=` 元信息行会被忽略，不产生节点警告。其余每行都由 `Node::from_share_link` 解析；不支持或格式错误的行会被跳过并警告。honk 不执行代理插件，因此带有非空插件值的分享链接也会被跳过。若正文没有受支持的节点 URI（包括只有元信息的正文），则拒绝整个正文。规范分享链接字段与协议见[节点参考](./nodes.md)。
+空行、注释和 Shadowrocket 的 `REMARKS=` / `STATUS=` 元信息行会被忽略，不产生节点警告。其余每行都由 `Node::from_share_link` 解析；不支持或格式错误的行会被跳过并警告，格式错误或不受支持的 ECH 条目（例如无效的 Base64/RFC 9849 载荷、冲突的 ECH 查询参数或不受支持的 `ech=` 解析器 URL）会逐条跳过（`malformed-subscription-entry`），不会拒绝同一订阅中的正常节点。honk 不执行代理插件，因此带有非空插件值的分享链接也会被跳过。若正文没有受支持的节点 URI（包括只有元信息的正文），则拒绝整个正文。规范分享链接字段与协议见[节点参考](./nodes.md)。
 
 ### Clash YAML 与 JSON
 
@@ -232,6 +232,7 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 | `skip-cert-verify`、`skip_cert_verify`、`insecure` | `skip_cert_verify` | 须使用原生布尔值；已提供的别名必须一致。 |
 | `fingerprint`、`pin-sha256`、`pin_sha256` | `tls_pin_sha256` | 叶证书 SHA-256 固定值（十六进制，忽略冒号和空白），取代 PKI 与主机名校验。所有 TLS 协议都会导入 Clash 的 `fingerprint`；无 TLS 协议则跳过该条目。已提供的别名必须一致。 |
 | `alpn` | `tls_alpn` | raw TCP TLS 的有序字符串列表或逗号分隔字符串；XHTTP 只接受 H2，省略时规范化为 `["h2"]`。QUIC 保留下文的协议专属规则。 |
+| `ech-opts` | `ech_enabled`、`ech_config` | 包含布尔值 `enable`、可选静态 Base64 `config`（省略或为空时开启 DNS 发现）与 `query-server-name` 的映射。关闭或 null 的块即使出现在非 TLS 协议上也会被忽略。活跃的 `enable: true` 会拒绝非 TLS 协议、未知的活跃子键以及仅用于发现的 `query-server-name`（`unsupported-subscription-entry`；静态 `config` 优先于 `query-server-name`），并拒绝 `tls: false` 或无效的类型／`config`（`malformed-subscription-entry`）。 |
 
 #### 协议专属选项
 
@@ -348,6 +349,7 @@ TLS/SNI、REALITY、WebSocket/gRPC（包括非 `Host` 升级标头）、VLESS �
 | VLESS 未启用 H2MUX/UoT 封装，且没有显式 `packet_encoding` 选择其他路径 | 使用 Single XUDP 并允许 UDP。这是 sing-box 导入默认值，不是 Auto 的全局含义。 |
 | gRPC 服务名为空或省略 | 保留 sing-box 的空服务名，不使用 honk 的 `GunService` 默认值。 |
 | Hysteria2 提供 `server_ports`，未提供 `server_port` | 以第一个跳跃端口作为名义端点。 |
+| `tls.ech` | 包含布尔值 `enabled`、可选 `config`（单个 `-----BEGIN ECH CONFIGS-----` PEM 字符串或行数组；省略或为空时开启 DNS 发现）、`config_path` 与 `query_server_name` 的对象。非活跃块（`enabled` 缺失、`null` 或 `false`）会被忽略。`tls.enabled: false` 与活跃 `ech.enabled: true` 的组合、活跃的 `config_path`、仅用于发现的 `query_server_name`（静态 `config` 优先）、非 `ECH CONFIGS`／多块／带头行／尾部多余内容的 PEM、无效的 Base64/RFC 9849 载荷以及未知的活跃 ECH 子字段都会以 `malformed-subscription-entry` 跳过该条目。 |
 | 节点级 uTLS 指纹提示 | 不覆盖 honk 的进程级 TLS 选择。 |
 
 不支持的链式代理、线协议功能和认证要求不会被静默丢弃。
