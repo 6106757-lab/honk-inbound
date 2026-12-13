@@ -40,6 +40,10 @@ Entries live in [changes/](changes/) until release.
 
 - VMess AEAD body streams now stop with an error after 65,536 chunks instead of reusing an AES-GCM nonce.
 
+### Internal
+
+- Vision uplink padding tests now accept an inner ClientHello of 900 bytes or more, which production sends unpadded, instead of assuming it always fits the long-padding range.
+
 ## [0.2.3-rc.4] - 2026-12-09
 
 ### Fixed
