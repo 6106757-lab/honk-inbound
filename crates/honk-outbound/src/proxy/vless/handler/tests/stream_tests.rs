@@ -452,12 +452,12 @@ fn read_vision_request(tls: &mut boring::ssl::SslStream<TlsRecordCapture>, uuid:
 
 /// Long padding tops a first frame shorter than 900 bytes up to
 /// 900..1400 bytes total; content already at least 900 bytes (a large
-/// inner ClientHello) goes out unpadded.
+/// inner ClientHello) gets only the short random padding.
 fn assert_long_padding(content_len: usize, padding: usize) {
     if content_len < 900 {
         assert!((900..1400).contains(&(content_len + padding)));
     } else {
-        assert_eq!(padding, 0);
+        assert!(padding < 256);
     }
 }
 

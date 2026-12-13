@@ -54,7 +54,7 @@ Entries live in [changes/](changes/) until release.
 - SOCKS5 UDP flows without kernel conn state no longer crash the process on admission or retirement: model flows admit through the shared admission check and retire userspace-only.
 - The SOCKS5 UDP association no longer registers a session-level observation row: only per-flow rows from the shared pipeline appear in the panel, so no connection shows up with no rule and no bytes.
 - Fix two connection-tracker tests to wait for the dial to complete before asserting the final proxy and chain values.
-- Vision uplink padding tests now accept an inner ClientHello of 900 bytes or more, which production sends unpadded, instead of assuming it always fits the long-padding range.
+- Vision uplink padding tests now accept an inner ClientHello of 900 bytes or more, which production sends with only the short random padding, instead of assuming it always fits the long-padding range.
 
 ## [0.2.3-rc.1] - 2026-12-06
 
