@@ -6,6 +6,40 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.3] - 2026-12-14
+
+### Added
+
+- Clash API `/proxies` node objects report `alive`, the TCP health state of the address families that have a probe or traffic result, so dashboards can tell a dead node from one showing its last successful delay.
+- Native `/api/v1/connections` rows report the client's source MAC as `src_mac`, and listing and bulk close accept a `mac` filter.
+
+### Changed
+
+- Updated Cargo dependencies, including rusqlite 0.43 and jsonschema 0.64.
+- Three consecutive real-traffic failures isolate a node in every domain; recovery is one successful health-check probe, and isolated nodes no longer show a stale latency.
+- Shrink expanded TCP copy-relay buffers to 8 KiB after 60 seconds idle with writes flushed, and drop them on EOF before draining.
+- Share BoringSSL contexts across DoT/DoH DNS and HTTP probes, cap the ECH discovery cache at 256 entries, shrink oversized TCP sniff negative-cache storage on prune, and add the opt-in `jemalloc-stats` Cargo feature.
+- Bootstrap DNS UDP queries are retransmitted 400ms and 1.2s after the initial send when no matching response has arrived, so one lost datagram no longer stalls proxy-server resolution for the full query timeout.
+- Validate inline `ech_config` and file-backed `ech_config_path` Base64 and RFC 9849 `ECHConfigList` wire syntax fail-closed (up to 65,537 decoded bytes) at node admission, file load, registry preflight, and QUIC client initialization; plaintext nodes outside QUIC, AnyTLS, and REALITY reject active ECH fields, QUIC and AnyTLS nodes with `tls: false` share TLS preflight and native offline-dependency validation with ordinary non-REALITY TCP TLS, and offline validation authorizes active `ech_config_path` entries only when actually used (excluding REALITY and inline-overridden paths).
+- Preserve literal `+` in share-link ECH query parameters (`ech_config`, `echconfig`, `ech`), trim stored static values, accept static Base64 `ECHConfigList` values in `ech=<base64>`, and enforce `ech_config` > `echconfig` > `ech` precedence while rejecting empty values and conflicts with `ech=0`/`false`. Breaking: unrecognized share-link `ech=...` values (such as `ech=https://...` or `ech=name+https://...`) are now rejected fail-closed instead of being silently treated as disabled.
+- Import Clash `ech-opts` (`enable`, `config`, `query-server-name`) and sing-box `tls.ech` (`enabled`, single `ECH CONFIGS` PEM `config`) in subscriptions, skipping malformed or unsupported ECH entries individually without rejecting healthy siblings.
+- Ignore and negatively cache (5 minutes) malformed DNS HTTPS RR `ech` payloads during discovery, align QUIC ECH discovery with `uses_ech_discovery()` and `tls_server_name()`, and keep Chromium-fingerprint ECH GREASE enabled when a valid `ECHConfigList` offers no supported parameters.
+- Optimize Hysteria2 UDP receive and send hot paths with zero-copy single-fragment datagram demux and defragmentation, single-lock receive state, and lazy fragmentation planning while keeping multi-fragment reassembly memory strictly bounded.
+- Enable Linux UDP GSO `sendmsg` (capped at 16 segments and 65,507 bytes per batch with automatic single-packet fallback) and `recvmmsg` batching on Hysteria2 Salamander and port-hopping sockets, and avoid port-hopping lock overhead when hopping is disabled.
+
+### Fixed
+
+- Health-check probes of a cold session node now inherit the node's detour binding on the throwaway probe runtime, so session warm-up dials through the front instead of direct and no longer marks detour-only nodes dead.
+- REALITY connections report client version 1.8.2, as sing-box and mihomo do, so servers that set `minClientVer` up to 1.8.2 accept them.
+- Clash accepts `disable-mtu-discovery: true` on TUIC and Juicity nodes, fixing the Hysteria2-only import error. The QUIC path MTU discovery toggle moved into the shared `QuicOptions`, so all three protocols honor the same setting in sing-box subscriptions, client records, and share links.
+- QUIC connections to IP-addressed servers (for example a Hysteria2 node whose certificate carries an iPAddress SAN) no longer fail certificate verification; IP literals are verified against iPAddress SANs and are not sent as SNI.
+- Ready-pool liveness checks now detect idle peer-closed TLS tunnels (such as TLS 1.3 Trojan connections left in `CLOSE-WAIT` behind unread post-handshake records) before reuse, preventing immediate connection resets on checkout.
+- A plain `HONK_VERSION_OVERRIDE` version string is now honored instead of being silently dropped in favor of `git describe`.
+
+### Security
+
+- VMess AEAD body streams now stop with an error after 65,536 chunks instead of reusing an AES-GCM nonce.
+
 ## [0.2.3-rc.4] - 2026-12-09
 
 ### Fixed
@@ -393,7 +427,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.4...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.4...v0.2.3
 [0.2.3-rc.4]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.3...v0.2.3-rc.4
 [0.2.3-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.2...v0.2.3-rc.3
 [0.2.3-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...v0.2.3-rc.2
