@@ -42,7 +42,7 @@ Entries live in [changes/](changes/) until release.
 
 ### Internal
 
-- Vision uplink padding tests now accept an inner ClientHello of 900 bytes or more, which production sends unpadded, instead of assuming it always fits the long-padding range.
+- Vision uplink padding tests now accept an inner ClientHello of 900 bytes or more, which production sends with only the short random padding, instead of assuming it always fits the long-padding range.
 
 ## [0.2.3-rc.4] - 2026-12-09
 
