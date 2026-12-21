@@ -27,6 +27,8 @@ node {
 
 The parser accepts both tagged and untagged entries. A non-empty dae tag replaces the link's `#fragment` name. An untagged link keeps its decoded fragment; without one, it receives the credential-free fallback `{scheme}-{host}`.
 
+Hysteria2 share links discard exactly empty pin values before applying the usual alias and last-value precedence; if no pin remains, the node has none. Elsewhere an empty pin is rejected. A selected malformed nonempty pin is always rejected.
+
 An absent or empty VMess JSON `ps` remark uses `vmess-{host}` before validation. A non-empty dae tag then replaces it.
 
 In quoted tags and links, a backslash escapes the next character when locating the closing quote; the source escape is retained in the parsed text.
