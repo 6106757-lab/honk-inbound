@@ -11,8 +11,7 @@ use axum::{Json, Router};
 use super::{
     ApiError, ErrorCode, NativeState, catalog, config, connections, datapath, dns, error, events,
     flows, geodata, groups, logs, management, parse_query, probes, providers, restart, routing,
-    security,
-    settings, telemetry, types,
+    security, settings, telemetry, types,
 };
 use types::RequestId;
 
