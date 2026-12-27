@@ -4369,6 +4369,80 @@ async fn node_death_purges_ready_stream_when_config_lock_is_busy() {
     );
 }
 
+/// The TCP ready pool and bare preconnect belong to the TCP liveness domain:
+/// a UDP-domain death leaves both in place, and only a TCP-domain death runs
+/// `pool.purge_node` and drops them.
+#[tokio::test]
+async fn udp_node_death_keeps_tcp_ready_pool_and_tcp_death_purges_it() {
+    let cp = test_cp().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let node =
+        Node::from_share_link(&format!("socks5://a:a@{address}#udp-death-ready-pool")).unwrap();
+    let mut config = Config::default();
+    config.nodes.push(node.clone());
+    assert!(
+        cp.apply_runtime_config(config, Default::default(), &DrainTracker::new())
+            .await
+            .accepted()
+    );
+    let generation = cp.runtime_registry.read().clone();
+    let target = "192.0.2.1:443".parse().unwrap();
+    let key = ConnectionPool::ready_key(generation.generation(), node.id, target, None);
+    let client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (_peer, _) = listener.accept().await.unwrap();
+    cp.connection_pool
+        .deposit_ready(
+            generation.generation(),
+            &key,
+            crate::proxy::ProxyStream {
+                stream: Box::new(client),
+                target_addr: target,
+                target_domain: None,
+            },
+        )
+        .await;
+    let addr = address.to_string();
+    let bare = tokio::net::TcpStream::connect(address).await.unwrap();
+    assert!(cp.connection_pool.deposit_tcp(&addr, bare).await);
+    cp.connection_pool.check_invariants();
+    assert_eq!(cp.connection_pool.ready_metrics().entries, 2);
+    assert!(cp.connection_pool.has_live_bare_entry(&addr));
+    // Bypass registration grace without replacing the ControlPlane death
+    // callback.
+    cp.alive_set().remove_node(node.id);
+
+    for _ in 0..3 {
+        cp.alive_set()
+            .report_unavailable_traffic(node.id, ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    cp.connection_pool.check_invariants();
+    assert_eq!(
+        cp.connection_pool.ready_metrics().entries,
+        2,
+        "a UDP-domain death must not purge the node's TCP ready pool or bare preconnect"
+    );
+    assert!(
+        cp.connection_pool.has_live_bare_entry(&addr),
+        "a UDP-domain death must leave the node's bare preconnect in place"
+    );
+
+    for _ in 0..3 {
+        cp.alive_set().mark_dead(node.id);
+    }
+    cp.connection_pool.check_invariants();
+    assert_eq!(
+        cp.connection_pool.ready_metrics().entries,
+        0,
+        "a TCP-domain death must purge the node's ready and bare entries"
+    );
+    assert!(
+        !cp.connection_pool.has_live_bare_entry(&addr),
+        "a TCP-domain death must drop the node's bare preconnect"
+    );
+    assert!(cp.connection_pool.acquire_ready(&key).await.is_none());
+}
+
 #[tokio::test]
 async fn node_death_closes_tracked_connection() {
     let (cp, config, _generation, _key, _peer) = ready_pool_reload_fixture().await;
@@ -4465,6 +4539,220 @@ async fn node_death_closes_tracked_connection() {
     tracker.remove(&dead_id);
     tracker.remove(&grouped_id);
     tracker.remove(&other_id);
+}
+
+type NodeDeathFlow = (
+    String,
+    Arc<tokio::sync::Notify>,
+    Arc<crate::connection_tracker::CloseSignal>,
+);
+
+/// Register an owned inbound flow row on `node_name` riding `network`
+/// ("tcp" / "udp"). The returned cancel/signal pair is acknowledged by
+/// [`spawn_close_ack`] once the death callback claims the row.
+fn register_node_death_flow(
+    tracker: &crate::connection_tracker::ConnectionTracker,
+    node_name: &str,
+    network: &str,
+) -> NodeDeathFlow {
+    let signal = crate::connection_tracker::CloseSignal::new();
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    let id = tracker.register_owned(
+        crate::connection_tracker::ConnectionEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            source: "172.20.1.20:41000".into(),
+            src_mac: None,
+            destination: "192.0.2.7:3478".into(),
+            proxy: node_name.to_string(),
+            #[cfg(feature = "native-api")]
+            routed_outbound: Some(node_name.to_string()),
+            #[cfg(feature = "native-api")]
+            native_flow_id: None,
+            rule: "Fallback".into(),
+            rule_payload: String::new(),
+            chains: Vec::new(),
+            upload: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            download: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            start_time: std::time::Instant::now(),
+            domain: None,
+            network: network.into(),
+            process: None,
+            process_path: None,
+        },
+        crate::connection_tracker::ConnectionOwner {
+            signal: Arc::clone(&signal),
+            action: crate::connection_tracker::CloseAction::Inbound {
+                cancel: Arc::clone(&cancel),
+            },
+            groups: parking_lot::RwLock::new(Vec::new()),
+        },
+    );
+    (id, cancel, signal)
+}
+
+/// Stand-in for a relay: acknowledges the close request by finishing the
+/// shared close signal.
+fn spawn_close_ack(
+    cancel: Arc<tokio::sync::Notify>,
+    signal: Arc<crate::connection_tracker::CloseSignal>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        cancel.notified().await;
+        signal.finish(true);
+    })
+}
+
+/// A live UDP endpoint bound to `node_id`, still initializing — the state a
+/// SOCKS5 UDP ASSOCIATE per-target transport leaves in the pool while its
+/// dial is in flight.
+fn initializing_node_udp_lease(
+    cp: &ControlPlane,
+    node_id: uuid::Uuid,
+) -> super::udp_endpoint::UdpInitLease {
+    let stats = Arc::new(StatsManager::new());
+    let client = "172.20.1.20:41000".parse().unwrap();
+    let dst = "192.0.2.7:3478".parse().unwrap();
+    let permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .unwrap();
+    let lease = match cp
+        .udp_pool
+        .reserve_or_enqueue(client, dst, b"first", permit, &stats)
+    {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("UDP endpoint fixture must initialize"),
+    };
+    assert!(lease.bind_selected_node(node_id));
+    lease
+}
+
+/// Group selection tracks TCP and UDP liveness separately, so a TCP-domain
+/// death must not tear down what the node still carries over UDP: a live
+/// SOCKS5 UDP ASSOCIATE flow (tracked `udp` row) and its pooled UDP endpoint
+/// stay up, while TCP flows on the node close. Once the UDP domain dies too,
+/// the UDP flow and endpoint are retired.
+#[tokio::test]
+async fn tcp_node_death_keeps_udp_flow_and_endpoint() {
+    let (cp, config, _generation, _key, _peer) = ready_pool_reload_fixture().await;
+    let node_id = config.nodes[0].id;
+    // Bypass registration grace without replacing the ControlPlane death
+    // callback. Removing the node also drops its registered name, so the
+    // callback reports the node id as the name; the tracked rows use that
+    // same label, exactly as a registered node's name would be used.
+    cp.alive_set().remove_node(node_id);
+    let node_name = node_id.to_string();
+
+    let tracker = cp.connection_tracker.clone();
+    let (tcp_id, tcp_cancel, tcp_signal) = register_node_death_flow(&tracker, &node_name, "tcp");
+    let (udp_id, udp_cancel, udp_signal) = register_node_death_flow(&tracker, &node_name, "udp");
+    let lease = initializing_node_udp_lease(&cp, node_id);
+
+    let tcp_signal_check = Arc::clone(&tcp_signal);
+    let tcp_relay = spawn_close_ack(tcp_cancel, tcp_signal);
+    let udp_signal_check = Arc::clone(&udp_signal);
+    let udp_relay = spawn_close_ack(Arc::clone(&udp_cancel), udp_signal);
+
+    for _ in 0..3 {
+        cp.alive_set().mark_dead(node_id);
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), tcp_relay)
+        .await
+        .expect("TCP-domain death must close the node's TCP flow promptly")
+        .unwrap();
+    assert!(
+        tcp_signal_check.is_terminal(),
+        "the TCP flow on the dead node is closed"
+    );
+    assert!(
+        lease.still_initializing(),
+        "a TCP-domain death must not remove the node's UDP endpoint"
+    );
+    assert!(
+        !udp_signal_check.is_terminal(),
+        "a TCP-domain death must not close the node's UDP flow"
+    );
+
+    // Only the UDP domain's death retires UDP work on the node.
+    for _ in 0..3 {
+        cp.alive_set()
+            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    assert!(
+        !lease.still_initializing(),
+        "UDP-domain death must remove the node's UDP endpoint"
+    );
+    tokio::time::timeout(Duration::from_secs(5), udp_relay)
+        .await
+        .expect("UDP-domain death must close the node's UDP flow promptly")
+        .unwrap();
+    assert!(
+        udp_signal_check.is_terminal(),
+        "the UDP flow on the dead node is closed"
+    );
+    drop(lease);
+    drop(udp_cancel);
+    tracker.remove(&tcp_id);
+    tracker.remove(&udp_id);
+}
+
+/// The other direction of the same independent liveness: a UDP-domain death
+/// retires the node's pooled UDP endpoint and its UDP-riding row while the
+/// live TCP domain's row stays open until TCP itself dies.
+#[tokio::test]
+async fn udp_node_death_keeps_tcp_flow_and_closes_udp_flow_and_endpoint() {
+    let (cp, config, _generation, _key, _peer) = ready_pool_reload_fixture().await;
+    let node_id = config.nodes[0].id;
+    cp.alive_set().remove_node(node_id);
+    let node_name = node_id.to_string();
+
+    let tracker = cp.connection_tracker.clone();
+    let (tcp_id, tcp_cancel, tcp_signal) = register_node_death_flow(&tracker, &node_name, "tcp");
+    let (udp_id, udp_cancel, udp_signal) = register_node_death_flow(&tracker, &node_name, "udp");
+    let lease = initializing_node_udp_lease(&cp, node_id);
+
+    let tcp_signal_check = Arc::clone(&tcp_signal);
+    let tcp_relay = spawn_close_ack(tcp_cancel, tcp_signal);
+    let udp_signal_check = Arc::clone(&udp_signal);
+    let udp_relay = spawn_close_ack(udp_cancel, udp_signal);
+
+    for _ in 0..3 {
+        cp.alive_set()
+            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
+    }
+
+    assert!(
+        !lease.still_initializing(),
+        "UDP-domain death must remove the node's UDP endpoint"
+    );
+    tokio::time::timeout(Duration::from_secs(5), udp_relay)
+        .await
+        .expect("UDP-domain death must close the node's UDP flow promptly")
+        .unwrap();
+    assert!(
+        udp_signal_check.is_terminal(),
+        "the UDP flow on the dead UDP domain is closed"
+    );
+    assert!(
+        !tcp_signal_check.is_terminal(),
+        "a UDP-domain death must not close the node's TCP flow"
+    );
+
+    // The TCP dimension is independent and still closes on its own death.
+    for _ in 0..3 {
+        cp.alive_set().mark_dead(node_id);
+    }
+    tokio::time::timeout(Duration::from_secs(5), tcp_relay)
+        .await
+        .expect("TCP-domain death must close the node's TCP flow promptly")
+        .unwrap();
+    assert!(
+        tcp_signal_check.is_terminal(),
+        "the TCP flow on the dead TCP domain is closed"
+    );
+    drop(lease);
+    tracker.remove(&tcp_id);
+    tracker.remove(&udp_id);
 }
 
 #[tokio::test]

@@ -569,7 +569,7 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
     let deaths = Arc::new(AtomicUsize::new(0));
     let callback_pool = Arc::clone(&pool);
     let callback_deaths = Arc::clone(&deaths);
-    alive.set_death_callback(Some(Box::new(move |node_id, _| {
+    alive.set_death_callback(Some(Box::new(move |node_id, _, _| {
         callback_deaths.fetch_add(1, Ordering::Relaxed);
         callback_pool.remove_by_node(node_id);
     })));
