@@ -2,6 +2,9 @@ use super::*;
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::sync::atomic::Ordering;
 
+/// Traffic-based death needs six consecutive failures (probe death stays at 3).
+const TRAFFIC_DEATH_ATTEMPTS: u32 = 6;
+
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
@@ -622,26 +625,68 @@ fn test_traffic_failures_ignored_during_grace() {
     );
 }
 
-/// Three consecutive real-traffic failures isolate a node in every domain;
-/// a success in between resets the streak, and one probe success revives it.
+/// Six consecutive real-traffic failures isolate a node in that domain and
+/// family; a success in between resets the streak, five failures stay alive,
+/// and one probe success revives it.
 #[test]
-fn test_traffic_failures_isolate_after_three() {
+fn test_traffic_failures_isolate_after_six() {
     for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         let set = AliveDialerSet::new();
         // Unregistered → outside the grace period, failures count immediately.
-        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
-        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
-        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+        for _ in 0..TRAFFIC_DEATH_ATTEMPTS - 1 {
+            set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        }
+        assert!(
+            set.is_alive_for(id(1), domain, IpVersion::V4),
+            "{domain:?} must survive {} traffic failures",
+            TRAFFIC_DEATH_ATTEMPTS - 1
+        );
         // A success breaks the streak.
         set.report_available_traffic(id(1), domain, IpVersion::V4);
+        for _ in 0..TRAFFIC_DEATH_ATTEMPTS - 1 {
+            set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        }
+        assert!(
+            set.is_alive_for(id(1), domain, IpVersion::V4),
+            "a success between failures resets the traffic streak"
+        );
         set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
-        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
-        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
-        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
-        assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
+        assert!(
+            !set.is_alive_for(id(1), domain, IpVersion::V4),
+            "{domain:?} dies on traffic failure {TRAFFIC_DEATH_ATTEMPTS}"
+        );
         // Recovery is the health check's job: one probe success revives.
         set.record_probe_latency(id(1), domain, IpVersion::V4, Duration::from_millis(5));
         assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+    }
+}
+
+/// The traffic-death threshold is six: the first five failures leave the
+/// node alive, and the sixth flips it dead (and fires the death callback).
+#[test]
+fn traffic_death_threshold_is_six() {
+    for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        assert_eq!(traffic_failure_threshold(domain), TRAFFIC_DEATH_ATTEMPTS);
+        assert_eq!(probe_failure_threshold(domain), 3);
+    }
+    let set = AliveDialerSet::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls2 = Arc::clone(&calls);
+    set.set_death_callback(Some(Box::new(move |_, _, _, _| {
+        calls2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    })));
+    for count in 1..=TRAFFIC_DEATH_ATTEMPTS {
+        set.report_unavailable_traffic(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+        assert_eq!(
+            set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4),
+            count < TRAFFIC_DEATH_ATTEMPTS,
+            "after {count} traffic failures"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(count == TRAFFIC_DEATH_ATTEMPTS),
+            "death callback fires once on the sixth failure"
+        );
     }
 }
 
@@ -1458,19 +1503,36 @@ async fn raw_tcp_probe_with_v4_only_node_address_leaves_v6_untouched() {
 struct MockUdpProber {
     result: Option<Result<Duration, String>>,
     data_path: Option<Result<Duration, String>>,
+    dns_family: Option<IpVersion>,
+    data_family: Option<IpVersion>,
 }
 
 impl MockUdpProber {
+    /// DNS success over the V4 path (the common literal/default check
+    /// target): marks only V4 alive, never V6.
     fn ok(latency: Duration) -> Self {
         Self {
             result: Some(Ok(latency)),
             data_path: None,
+            dns_family: Some(IpVersion::V4),
+            data_family: None,
+        }
+    }
+    /// DNS success over the V6 path: marks only V6 alive, never V4.
+    fn ok_v6(latency: Duration) -> Self {
+        Self {
+            result: Some(Ok(latency)),
+            data_path: None,
+            dns_family: Some(IpVersion::V6),
+            data_family: None,
         }
     }
     fn err(msg: &str) -> Self {
         Self {
             result: Some(Err(msg.to_string())),
             data_path: None,
+            dns_family: Some(IpVersion::V4),
+            data_family: None,
         }
     }
     /// DNS check target blocked, but the independent data-path handshake
@@ -1479,19 +1541,36 @@ impl MockUdpProber {
         Self {
             result: Some(Err("dns probe refused".to_string())),
             data_path: Some(Ok(latency)),
+            dns_family: Some(IpVersion::V4),
+            data_family: Some(IpVersion::V4),
         }
     }
     fn dns_skipped_data_ok(latency: Duration) -> Self {
         Self {
             result: None,
             data_path: Some(Ok(latency)),
+            dns_family: None,
+            data_family: Some(IpVersion::V4),
         }
     }
     fn skipped() -> Self {
         Self {
             result: None,
             data_path: None,
+            dns_family: None,
+            data_family: None,
         }
+    }
+    /// Override the address family each signal reports (the real prober
+    /// derives these from the resolved check targets).
+    fn with_families(
+        mut self,
+        dns_family: Option<IpVersion>,
+        data_family: Option<IpVersion>,
+    ) -> Self {
+        self.dns_family = dns_family;
+        self.data_family = data_family;
+        self
     }
 }
 
@@ -1510,11 +1589,15 @@ impl UdpProber for MockUdpProber {
             .data_path
             .clone()
             .map(|result| result.map_err(anyhow::Error::msg));
+        let dns_family = self.dns_family;
+        let data_family = self.data_family;
         Box::pin(async move {
             UdpProbeOutcome {
                 dns: r,
                 data_path,
                 observations: [None, None],
+                dns_family,
+                data_family,
             }
         })
     }
@@ -1535,6 +1618,8 @@ impl UdpProber for PendingUdpProber {
                 dns: completed.map(|()| Err(anyhow::anyhow!("UDP probe timeout"))),
                 data_path: None,
                 observations: [None, None],
+                dns_family: Some(IpVersion::V4),
+                data_family: None,
             }
         })
     }
@@ -1554,6 +1639,8 @@ impl UdpProber for CapacityUdpProber {
                 dns: Some(Err(crate::proxy::PacketRejection::Capacity.into())),
                 data_path: Some(Err(crate::proxy::PacketRejection::Capacity.into())),
                 observations: [None, None],
+                dns_family: None,
+                data_family: None,
             }
         })
     }
@@ -1580,6 +1667,8 @@ impl UdpProber for DelayedUdpProber {
                     dns: None,
                     data_path: None,
                     observations: [None, None],
+                    dns_family: None,
+                    data_family: None,
                 };
             }
             UdpProbeOutcome {
@@ -1595,6 +1684,8 @@ impl UdpProber for DelayedUdpProber {
                     )),
                     None,
                 ],
+                dns_family: Some(IpVersion::V4),
+                data_family: None,
             }
         })
     }
@@ -1691,7 +1782,7 @@ async fn removed_node_discards_collections_and_late_probe_results() {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }));
         let calls = Arc::clone(&callbacks);
-        set.set_death_callback(Some(Box::new(move |_, _, _| {
+        set.set_death_callback(Some(Box::new(move |_, _, _, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
 
@@ -1761,7 +1852,7 @@ async fn late_http_probe_preserves_unregistered_traffic_health() {
         }
         let deaths = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = Arc::clone(&deaths);
-        set.set_death_callback(Some(Box::new(move |_, _, _| {
+        set.set_death_callback(Some(Box::new(move |_, _, _, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
         release.notify_one();
@@ -1901,7 +1992,7 @@ fn recovered_traffic_suppresses_a_pending_probe_death_notification() {
     }));
     let deaths = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = Arc::clone(&deaths);
-    set.set_death_callback(Some(Box::new(move |_, _, _| {
+    set.set_death_callback(Some(Box::new(move |_, _, _, _| {
         calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     })));
     let history = set.probe_history.write();
@@ -1956,7 +2047,7 @@ async fn reentrant_probe_callbacks_cannot_update_replacement_registration() {
         };
         let deaths = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = Arc::clone(&deaths);
-        set.set_death_callback(Some(Box::new(move |_, _, _| {
+        set.set_death_callback(Some(Box::new(move |_, _, _, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
         let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2015,15 +2106,26 @@ async fn test_probe_node_udp_dns_blocked_but_data_path_ok_keeps_data_udp_alive()
     for _ in 0..3 {
         assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
     }
-    for ipver in [IpVersion::V4, IpVersion::V6] {
-        // The DNS check target is unreachable through the node: DnsUdp dies.
-        assert!(!set.is_alive_for(id(1), ProbeDomain::DnsUdp, ipver));
-        // The data path provably works: DataUdp stays alive, so the node
-        // remains UDP-selectable and real traffic can flow.
-        assert!(set.is_alive_for(id(1), ProbeDomain::DataUdp, ipver));
+    // The DNS check target is unreachable through the node over V4: DnsUdp
+    // V4 dies. The data path provably works over V4: DataUdp V4 stays
+    // alive, so the node remains UDP-selectable and real traffic can flow.
+    assert!(!set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
+    assert!(set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4));
+    assert_eq!(
+        set.get_last_latency(id(1), ProbeDomain::DataUdp, IpVersion::V4),
+        Some(Duration::from_millis(12))
+    );
+    // The V4-only probe carries no V6 evidence.
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         assert_eq!(
-            set.get_last_latency(id(1), ProbeDomain::DataUdp, ipver),
-            Some(Duration::from_millis(12))
+            set.get_last_latency(id(1), domain, IpVersion::V6),
+            None,
+            "{domain:?}/V6 must not gain a latency from a V4 probe"
+        );
+        assert!(
+            set.get_probe_history(id(1), domain, IpVersion::V6)
+                .is_empty(),
+            "{domain:?}/V6 must not gain probe history from a V4 probe"
         );
     }
 }
@@ -2036,16 +2138,25 @@ async fn test_probe_node_udp_dns_skip_updates_only_measured_data_path() {
     )));
 
     assert!(set.probe_node_udp(id(1), Duration::from_millis(20)).await);
+    // Only the probed V4 data family is updated.
+    assert_eq!(
+        set.get_last_latency(id(1), ProbeDomain::DataUdp, IpVersion::V4),
+        Some(Duration::from_millis(7))
+    );
     for ipver in [IpVersion::V4, IpVersion::V6] {
-        assert_eq!(
-            set.get_last_latency(id(1), ProbeDomain::DataUdp, ipver),
-            Some(Duration::from_millis(7))
-        );
         assert!(
             set.get_probe_history(id(1), ProbeDomain::DnsUdp, ipver)
                 .is_empty()
         );
     }
+    assert_eq!(
+        set.get_last_latency(id(1), ProbeDomain::DataUdp, IpVersion::V6),
+        None
+    );
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::DataUdp, IpVersion::V6)
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -2058,16 +2169,25 @@ async fn test_probe_node_udp_success_marks_udp_domains_alive() {
     assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
 
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        for ipver in [IpVersion::V4, IpVersion::V6] {
-            assert!(
-                set.is_alive_for(id(1), domain, ipver),
-                "{domain:?}/{ipver:?} must be alive after a successful UDP probe"
-            );
-            assert_eq!(
-                set.get_last_latency(id(1), domain, ipver),
-                Some(Duration::from_millis(42))
-            );
-        }
+        assert!(
+            set.is_alive_for(id(1), domain, IpVersion::V4),
+            "{domain:?}/V4 must be alive after a successful UDP probe"
+        );
+        assert_eq!(
+            set.get_last_latency(id(1), domain, IpVersion::V4),
+            Some(Duration::from_millis(42))
+        );
+        // The V4-only probe carries no V6 evidence.
+        assert_eq!(
+            set.get_last_latency(id(1), domain, IpVersion::V6),
+            None,
+            "{domain:?}/V6 must not gain a latency from a V4 probe"
+        );
+        assert!(
+            set.get_probe_history(id(1), domain, IpVersion::V6)
+                .is_empty(),
+            "{domain:?}/V6 must gain no probe history from a V4 probe"
+        );
     }
     assert!(set.has_udp_state(id(1)));
     // TCP state is untouched by the UDP probe.
@@ -2094,9 +2214,15 @@ async fn test_probe_node_udp_failures_kill_udp_domains_only() {
         assert!(set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
     }
     assert!(!set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    for ipver in [IpVersion::V4, IpVersion::V6] {
-        assert!(!set.is_alive_for(id(1), ProbeDomain::DataUdp, ipver));
-        assert!(!set.is_alive_for(id(1), ProbeDomain::DnsUdp, ipver));
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
+        // The V4-only probe failures carry no V6 evidence: V6 stays in its
+        // untouched state instead of being condemned by V4 results.
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V6));
+        assert!(
+            set.get_probe_history(id(1), domain, IpVersion::V6)
+                .is_empty()
+        );
     }
     // TCP domains are never touched by UDP probe failures.
     assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4));
@@ -2122,6 +2248,105 @@ async fn test_probe_node_udp_timeout_counts_as_failure() {
         !set.get_probe_history(id(1), ProbeDomain::DataUdp, IpVersion::V4)
             .is_empty()
     );
+    // The timeout was measured on the V4 path only.
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::DataUdp, IpVersion::V6)
+            .is_empty()
+    );
+}
+
+/// The regression behind the V4/V6 death loop: a V4 UDP probe must never
+/// mark a dead V6 UDP domain alive again. A node without IPv6 used to be
+/// flipped V6-alive every few seconds by its V4 probe, and the next V6
+/// packet marked it dead again (killing the node's live V4 flows too).
+#[tokio::test]
+async fn udp_v4_probe_success_does_not_mark_v6_alive() {
+    let set = AliveDialerSet::new();
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        for _ in 0..3 {
+            set.mark_dead_for(id(1), domain, IpVersion::V6);
+        }
+        assert!(!set.is_alive_for(id(1), domain, IpVersion::V6));
+    }
+    set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(42))));
+
+    assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        assert!(
+            set.is_alive_for(id(1), domain, IpVersion::V4),
+            "{domain:?}/V4 must be marked alive by the V4 probe"
+        );
+        assert!(
+            !set.is_alive_for(id(1), domain, IpVersion::V6),
+            "a V4-only UDP probe must not revive {domain:?}/V6"
+        );
+        assert!(
+            set.get_probe_history(id(1), domain, IpVersion::V6)
+                .is_empty()
+        );
+        assert_eq!(set.get_last_latency(id(1), domain, IpVersion::V6), None);
+    }
+}
+
+/// DNS and data-path probes can run over different families; each outcome
+/// only touches the family it probed.
+#[tokio::test]
+async fn udp_probe_families_are_reported_per_signal() {
+    let set = AliveDialerSet::new();
+    // Mark V4 DataUdp dead so we can see that the V6 data success does not
+    // revive it.
+    for _ in 0..3 {
+        set.mark_dead_for(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    set.set_udp_probe(Arc::new(
+        MockUdpProber::dns_blocked_data_ok(Duration::from_millis(9))
+            .with_families(Some(IpVersion::V4), Some(IpVersion::V6)),
+    ));
+
+    for _ in 0..3 {
+        assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
+    }
+    // DNS failed over V4: DnsUdp V4 dies. DataUdp V4 was not probed by the
+    // V6 data handshake and stays dead.
+    assert!(!set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
+    assert!(!set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4));
+    // The data handshake succeeded over V6: DataUdp V6 is alive with its
+    // latency; DnsUdp V6 was never probed.
+    assert!(set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V6));
+    assert_eq!(
+        set.get_last_latency(id(1), ProbeDomain::DataUdp, IpVersion::V6),
+        Some(Duration::from_millis(9))
+    );
+    assert_eq!(
+        set.get_last_latency(id(1), ProbeDomain::DnsUdp, IpVersion::V6),
+        None
+    );
+}
+
+/// The mirror image: a V6 UDP probe marks only V6 alive and leaves a dead
+/// V4 UDP domain dead.
+#[tokio::test]
+async fn udp_v6_probe_success_marks_only_v6_alive() {
+    let set = AliveDialerSet::new();
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        for _ in 0..3 {
+            set.mark_dead_for(id(1), domain, IpVersion::V4);
+        }
+        assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
+    }
+    set.set_udp_probe(Arc::new(MockUdpProber::ok_v6(Duration::from_millis(42))));
+
+    assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V6));
+        assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
+        assert!(
+            set.get_probe_history(id(1), domain, IpVersion::V4)
+                .is_empty()
+        );
+    }
 }
 
 #[tokio::test]
@@ -2236,7 +2461,7 @@ fn test_death_callback_fires_on_flip_only() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let calls2 = calls.clone();
     set.set_death_callback(Some(Box::new(
-        move |node: Uuid, _name: &str, _domain: ProbeDomain| {
+        move |node: Uuid, _name: &str, _domain: ProbeDomain, _ipver: IpVersion| {
             calls2.lock().unwrap().push(node);
         },
     )));
@@ -2272,7 +2497,7 @@ fn test_death_callback_skipped_while_udp_sibling_alive() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let calls2 = calls.clone();
     set.set_death_callback(Some(Box::new(
-        move |node: Uuid, _name: &str, _domain: ProbeDomain| {
+        move |node: Uuid, _name: &str, _domain: ProbeDomain, _ipver: IpVersion| {
             calls2.lock().unwrap().push(node);
         },
     )));
@@ -2306,7 +2531,7 @@ fn test_death_callback_reports_the_dead_domain() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let calls2 = calls.clone();
     set.set_death_callback(Some(Box::new(
-        move |node: Uuid, _name: &str, domain: ProbeDomain| {
+        move |node: Uuid, _name: &str, domain: ProbeDomain, _ipver: IpVersion| {
             calls2.lock().unwrap().push((node, domain));
         },
     )));
@@ -2337,6 +2562,53 @@ fn test_death_callback_reports_the_dead_domain() {
         *calls.lock().unwrap(),
         vec![(id(1), ProbeDomain::Tcp), (id(1), ProbeDomain::DnsUdp)],
         "the UDP-domain death reports its own domain"
+    );
+}
+
+/// The death callback names the address family that died, and an alive
+/// sibling in the other family never shields this family from its own death:
+/// a V6 UDP death must still reach cleanup while V4 UDP is healthy.
+#[test]
+fn test_death_callback_reports_the_dead_family() {
+    let set = AliveDialerSet::new();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls2 = calls.clone();
+    set.set_death_callback(Some(Box::new(
+        move |node: Uuid, _name: &str, domain: ProbeDomain, ipver: IpVersion| {
+            calls2.lock().unwrap().push((node, domain, ipver));
+        },
+    )));
+
+    // V4 UDP is explicitly alive in both domains.
+    set.mark_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+    set.mark_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4);
+
+    // A V6 DnsUdp death is reported as V6 even though V4 is alive in both
+    // domains: the other family carries no evidence for V6.
+    for _ in 0..3 {
+        set.mark_dead_for(id(1), ProbeDomain::DnsUdp, IpVersion::V6);
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![(id(1), ProbeDomain::DnsUdp, IpVersion::V6)]
+    );
+
+    // A V4 DataUdp death stays suppressed while its V4 sibling is alive.
+    for _ in 0..3 {
+        set.mark_dead_for(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // Once the V4 sibling dies too, the V4 death fires with its own family.
+    for _ in 0..3 {
+        set.mark_dead_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4);
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            (id(1), ProbeDomain::DnsUdp, IpVersion::V6),
+            (id(1), ProbeDomain::DnsUdp, IpVersion::V4),
+        ]
     );
 }
 
@@ -2876,7 +3148,7 @@ fn native_observations_exclude_legacy_and_preserve_zero_and_failures() {
 }
 
 #[tokio::test]
-async fn native_udp_observations_precede_legacy_family_fanout() {
+async fn native_udp_observations_precede_family_attributed_health() {
     struct QualifiedUdp;
     impl UdpProber for QualifiedUdp {
         fn probe_udp(
@@ -2906,6 +3178,8 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
                             at,
                         )),
                     ],
+                    dns_family: Some(IpVersion::V4),
+                    data_family: Some(IpVersion::V6),
                 }
             })
         }
@@ -2932,9 +3206,22 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
                 && sample.ip_version == IpVersion::V6
                 && sample.latency == Some(Duration::from_millis(4)))
     );
+    // Each signal marks only the family it actually probed: the DNS exchange
+    // ran over V4 (both UDP domains on V4), the data path over V6 (DataUdp
+    // V6 only). DnsUdp V6 was never probed and gains nothing.
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        assert_eq!(
+            set.get_last_latency(node, domain, IpVersion::V4),
+            Some(Duration::from_millis(30))
+        );
+    }
     assert_eq!(
         set.get_last_latency(node, ProbeDomain::DataUdp, IpVersion::V6),
-        Some(Duration::from_millis(30))
+        Some(Duration::from_millis(40))
+    );
+    assert_eq!(
+        set.get_last_latency(node, ProbeDomain::DnsUdp, IpVersion::V6),
+        None
     );
     assert_eq!(set.health_observations(node), observations);
 }
@@ -3700,6 +3987,8 @@ impl UdpProber for RecordingUdpProber {
                 dns: Some(Ok(Duration::from_millis(5))),
                 data_path: None,
                 observations: [None, None],
+                dns_family: Some(IpVersion::V4),
+                data_family: None,
             }
         })
     }
