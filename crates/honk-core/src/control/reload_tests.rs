@@ -4832,7 +4832,7 @@ async fn udp_v6_node_death_keeps_v4_udp_endpoint_and_flow() {
     let tcp_signal_check = Arc::clone(&tcp_signal);
     let _tcp_relay = spawn_close_ack(tcp_cancel, tcp_signal);
     let v4_signal_check = Arc::clone(&v4_signal);
-    let _v4_relay = spawn_close_ack(Arc::clone(&v4_cancel), v4_signal);
+    let v4_relay = spawn_close_ack(Arc::clone(&v4_cancel), v4_signal);
     let v6_signal_check = Arc::clone(&v6_signal);
     let v6_relay = spawn_close_ack(v6_cancel, v6_signal);
 
