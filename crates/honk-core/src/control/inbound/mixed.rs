@@ -10,7 +10,7 @@
 //! CONNECT is a tunnel: it returns after the relay ends.
 
 use super::super::connection::ControlPlaneHandle;
-use super::super::sockets::arm_client_liveness;
+use super::super::sockets::{arm_client_liveness, clear_client_keepalive};
 use super::dial::{InboundDial, InboundDialError};
 use super::http::{self, CONNECT_ESTABLISHED};
 use super::param::{self, ClientParam, InboundTarget, ProtoError, ReadBuffer};
@@ -229,6 +229,11 @@ async fn serve_socks(
                 tracing::debug!(%error, "SOCKS5 UDP ASSOCIATE 回复失败");
                 return Ok(());
             }
+            // A UDP association's control connection carries no data, so the
+            // socket keepalive armed at accept would reap a live client whose
+            // traffic all runs over UDP. From here the association's UDP
+            // activity is its liveness evidence (see clear_client_keepalive).
+            clear_client_keepalive(rb.stream_mut());
             return udp::serve_udp_associate(
                 rb.stream_mut(),
                 param.client_addr,
