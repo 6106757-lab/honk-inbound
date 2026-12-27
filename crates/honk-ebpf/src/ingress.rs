@@ -719,6 +719,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
                 }
             };
         if incarnation != 0 {
+            pkt.incarnation = incarnation;
         } else if let Some(state) = crate::contrack::udp::lookup_udp_seen(&pkt.tuples.five) {
             return cached_udp_decision(ctx, link_h_len, pkt, state);
         } else {
