@@ -1355,6 +1355,29 @@ impl UdpEndpointPool {
         Some(result)
     }
 
+    /// (decision_token, generation) of the live pooled endpoint for this
+    /// tuple, if any. A SOCKS5 association that enqueues onto an endpoint it
+    /// did not create records this identity to own its retirement.
+    pub(in crate::control) fn endpoint_identity(
+        &self,
+        client: SocketAddr,
+        dst: SocketAddr,
+    ) -> Option<(u32, u64)> {
+        let entry = self.endpoints.get(&EndpointKey::new(client, dst))?;
+        match entry.value() {
+            EndpointEntry::Initializing(initializing) => {
+                Some((initializing.owner.token, initializing.generation))
+            }
+            EndpointEntry::Ready(ready)
+                if ready.alive.load(Ordering::Acquire)
+                    && !ready.endpoint.dead.load(Ordering::Acquire) =>
+            {
+                Some((ready.owner.token, ready.generation))
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::control) fn get(
         &self,

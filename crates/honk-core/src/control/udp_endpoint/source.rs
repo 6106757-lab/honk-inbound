@@ -124,6 +124,10 @@ pub(super) struct SourceOwner {
     sent: AtomicBool,
     receive_started: AtomicBool,
     has_reply: AtomicBool,
+    /// Bumped by successful sends so the receiver's idle deadline follows
+    /// last activity in either direction, not replies alone.
+    activity_epoch: AtomicU64,
+    activity_notify: Notify,
     send_gate: tokio::sync::Mutex<()>,
     next_view: AtomicU64,
     receive_notify: Notify,
@@ -183,6 +187,8 @@ impl SourceOwner {
             sent: AtomicBool::new(false),
             receive_started: AtomicBool::new(false),
             has_reply: AtomicBool::new(false),
+            activity_epoch: AtomicU64::new(0),
+            activity_notify: Notify::new(),
             receive_notify: Notify::new(),
             next_alive_report_at: AtomicI64::new(0),
             uplink_stall: UplinkStall::default(),
@@ -336,6 +342,21 @@ impl SourceOwner {
     fn note_sent(&self) {
         self.sent.store(true, Ordering::Release);
         self.uplink_stall.admitted();
+        self.activity_epoch.fetch_add(1, Ordering::Release);
+        self.activity_notify.notify_waiters();
+    }
+
+    async fn wait_for_activity_after(&self, observed: u64) -> u64 {
+        loop {
+            let notified = self.activity_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.activity_epoch.load(Ordering::Acquire);
+            if current != observed {
+                return current;
+            }
+            notified.await;
+        }
     }
 
     pub(super) fn fail(&self, outcome: ScoreOutcome) {
@@ -744,6 +765,7 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
 
     let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
+    let mut activity_epoch = owner.activity_epoch.load(Ordering::Acquire);
     // Created before the first readiness check and kept across packets: a retirement
     // that publishes `ready = false` and then notifies is seen by the flag or the
     // future, without re-registering a waiter for every reply.
@@ -782,6 +804,12 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
                     SourceReplyDisposition::Delivered | SourceReplyDisposition::Observed => {}
                     SourceReplyDisposition::Drop => {}
                 }
+            }
+            changed = owner.wait_for_activity_after(activity_epoch) => {
+                activity_epoch = changed;
+                reply_idle_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
             }
             _ = reply_idle_timeout.as_mut() => {
                 owner.idle_expired();

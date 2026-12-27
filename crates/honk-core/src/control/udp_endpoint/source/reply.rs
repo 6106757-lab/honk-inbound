@@ -99,6 +99,20 @@ impl UdpEndpointPool {
         state.active_foreign_reply = Some(peer);
         Some(ForeignReplyGuard(owner))
     }
+
+    /// A foreign reply belongs to one of this owner's flows, whose dialed
+    /// tuple did not match the reply source. Refresh activity on all of them
+    /// so a flow whose replies arrive from another address stays alive.
+    fn note_owner_reply_activity(&self, owner: &SourceOwner) {
+        for entry in self.endpoints.iter() {
+            if let EndpointEntry::Ready(ready) = entry.value()
+                && let EndpointTransport::Source(source) = &ready.endpoint.transport
+                && source.owner.id == owner.id
+            {
+                ready.endpoint.note_reply_activity();
+            }
+        }
+    }
 }
 
 pub(super) enum SourceReplyDisposition {
@@ -159,6 +173,7 @@ pub(super) async fn deliver_source_reply(
                 }
             };
             if !delivered {
+                endpoint.note_reply_activity();
                 endpoint
                     .native
                     .dropped("client_delivery_failed", Some("client_send_failed"));
@@ -214,6 +229,7 @@ pub(super) async fn deliver_source_reply(
                 SourceReplyDisposition::Observed
             } else {
                 owner.node_tracker.add_bytes(0, data.len() as u64);
+                pool.note_owner_reply_activity(owner);
                 SourceReplyDisposition::Delivered
             }
         }

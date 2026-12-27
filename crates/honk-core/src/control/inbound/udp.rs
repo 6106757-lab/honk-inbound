@@ -3,10 +3,15 @@
 //! Design: the relay socket shares the listener's IP **and port** with the TCP
 //! listener (TCP and UDP port spaces are independent). A single dispatcher task
 //! owns `recv_from` and fans datagrams out to per-control-connection sessions
-//! keyed by peer IP, so NAT clients whose UDP source port differs from their
-//! TCP source port still work. That is why one shared socket is used instead
-//! of a socket per association: a per-association socket would get an ephemeral
-//! port that a fixed public port-forward can never reach.
+//! keyed by the client IP and the association's UDP source port, so NAT clients
+//! whose UDP source port differs from their TCP source port still work and one
+//! client may hold several associations at once. The port is taken from the
+//! RFC 1928 handshake hint when the client declares one, otherwise the first
+//! datagram of the association claims it. A new association declaring the
+//! same port replaces the older session, which is closed right away. That is
+//! why one shared socket is used instead of a socket per association: a
+//! per-association socket would get an ephemeral port that a fixed public
+//! port-forward can never reach.
 //!
 //! The association is only a send/receive window. Each datagram is stripped
 //! of its SOCKS5 header and handed to the shared UDP pipeline
@@ -34,10 +39,11 @@
 //!
 //! Lifecycle: the TCP control connection owns the session (RFC 1928 says the
 //! UDP association terminates when the control connection closes). Closing it
-//! retires every flow the session still holds a record for, so
-//! reload/teardown leaves no zombie observation. A flow whose record the
-//! sweep already dropped is left to the pool's own idle timeout (see the
-//! sweep below).
+//! retires every flow the session still owns in the pool, so reload/teardown
+//! leaves no zombie observation. Ownership follows the association that last
+//! reserved or enqueued onto a flow: a session never retires a flow another
+//! association has taken over. A flow whose record the sweep already dropped
+//! is left to the pool's own idle timeout (see the sweep below).
 
 use super::super::connection::ControlPlaneHandle;
 use super::param::InboundTarget;
@@ -48,6 +54,7 @@ use honk_config::UdpHost;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
@@ -158,12 +165,56 @@ pub(in crate::control) fn wrap_reply_addr(source: SocketAddr, payload: &[u8]) ->
 }
 
 type Datagram = (SocketAddr, Vec<u8>);
-type SessionTable = Arc<Mutex<HashMap<IpAddr, mpsc::UnboundedSender<Datagram>>>>;
+
+/// How the association's UDP source port is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourcePort {
+    /// Nothing declared yet: the first datagram from this client IP claims it.
+    Unclaimed,
+    /// RFC 1928 handshake hint; the first datagram from another port re-claims
+    /// the association.
+    Hinted(u16),
+    /// Port observed on the association's own datagrams.
+    Claimed(u16),
+}
+
+impl SourcePort {
+    fn port(self) -> Option<u16> {
+        match self {
+            Self::Unclaimed => None,
+            Self::Hinted(port) | Self::Claimed(port) => Some(port),
+        }
+    }
+}
+
+/// One UDP ASSOCIATE session on the shared relay socket, identified by the
+/// client IP plus its UDP source port.
+struct SessionEntry {
+    id: u64,
+    port: SourcePort,
+    sender: mpsc::UnboundedSender<Datagram>,
+}
+
+type SessionTable = Arc<Mutex<HashMap<IpAddr, Vec<SessionEntry>>>>;
+
+/// Which association currently drives a pooled flow. Only the latest session
+/// that reserved or enqueued onto the endpoint may retire it on close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlowClaim {
+    session: u64,
+    token: u32,
+    generation: u64,
+}
+
+/// Association ids only grow, so a session id orders replacements: a newer
+/// id may take a flow over from an older one, never the other way round.
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One shared UDP socket per listener plus the session registry.
 pub(super) struct UdpRelay {
     socket: Arc<UdpSocket>,
     sessions: SessionTable,
+    claims: parking_lot::Mutex<HashMap<(SocketAddr, SocketAddr), FlowClaim>>,
     local_addr: SocketAddr,
 }
 
@@ -175,6 +226,7 @@ impl UdpRelay {
         Ok(Arc::new(Self {
             socket,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            claims: parking_lot::Mutex::new(HashMap::new()),
             local_addr,
         }))
     }
@@ -214,6 +266,48 @@ impl UdpRelay {
         Arc::clone(&self.socket)
     }
 
+    /// Record (or renew) this session's ownership of a pooled flow so only the
+    /// association currently driving it retires it when its session ends. An
+    /// older session (already replaced on the same source port) cannot take a
+    /// flow back from the newer one.
+    fn claim_flow(&self, key: (SocketAddr, SocketAddr), session: u64, token: u32, generation: u64) {
+        let mut claims = self.claims.lock();
+        let claim = FlowClaim {
+            session,
+            token,
+            generation,
+        };
+        match claims.get_mut(&key) {
+            Some(existing) if existing.session > session => {}
+            Some(existing) => *existing = claim,
+            None => {
+                claims.insert(key, claim);
+            }
+        }
+    }
+
+    /// Release this session's claim on a flow. Returns whether this session
+    /// still owned it, i.e. whether ending the session may retire the flow.
+    fn release_flow(
+        &self,
+        key: (SocketAddr, SocketAddr),
+        session: u64,
+        token: u32,
+        generation: u64,
+    ) -> bool {
+        let mut claims = self.claims.lock();
+        let owned = claims.get(&key)
+            == Some(&FlowClaim {
+                session,
+                token,
+                generation,
+            });
+        if owned {
+            claims.remove(&key);
+        }
+        owned
+    }
+
     /// Dispatcher loop. Returned as a future so the listener's `JoinSet` owns
     /// it and `abort_all()` during teardown actually cancels the recv loop.
     pub(super) async fn run_dispatcher(
@@ -241,7 +335,10 @@ impl UdpRelay {
                             continue;
                         }
                     };
-                    let sender = sessions.lock().await.get(&peer.ip()).cloned();
+                    let sender = {
+                        let mut table = sessions.lock().await;
+                        route_datagram(&mut table, peer)
+                    };
                     if let Some(sender) = sender {
                         // UDP has no backpressure: drop rather than block
                         // the single dispatcher on one slow session.
@@ -253,26 +350,53 @@ impl UdpRelay {
     }
 }
 
-/// Guard that removes the session from the registry on drop. `same_channel`
-/// makes sure a session cannot unregister a newer session from the same IP.
+/// Pick the association that owns a datagram from `peer` and assign the
+/// source port when the association did not have one yet.
+fn route_datagram(
+    table: &mut HashMap<IpAddr, Vec<SessionEntry>>,
+    peer: SocketAddr,
+) -> Option<mpsc::UnboundedSender<Datagram>> {
+    let list = table.get_mut(&peer.ip())?;
+    let port = peer.port();
+    if let Some(entry) = list.iter().find(|entry| entry.port.port() == Some(port)) {
+        return Some(entry.sender.clone());
+    }
+    // An unknown source port for this client IP: the first datagram names the
+    // port of an unclaimed association, or corrects a handshake hint the
+    // client did not actually use. A lone association on this IP follows any
+    // new source port (a NAT rebind keeps the control connection alive).
+    let index = list
+        .iter()
+        .rposition(|entry| entry.port == SourcePort::Unclaimed)
+        .or_else(|| {
+            list.iter()
+                .rposition(|entry| matches!(entry.port, SourcePort::Hinted(_)))
+        })
+        .or_else(|| (list.len() == 1).then_some(0))?;
+    list[index].port = SourcePort::Claimed(port);
+    Some(list[index].sender.clone())
+}
+
+/// Guard that removes the session from the registry on drop. `session_id`
+/// makes sure a session cannot unregister a newer session that replaced it.
 struct Registration {
     sessions: SessionTable,
     ip: IpAddr,
-    sender: mpsc::UnboundedSender<Datagram>,
+    session_id: u64,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         let sessions = Arc::clone(&self.sessions);
         let ip = self.ip;
-        let sender = self.sender.clone();
+        let session_id = self.session_id;
         tokio::spawn(async move {
             let mut table = sessions.lock().await;
-            if table
-                .get(&ip)
-                .is_some_and(|live| live.same_channel(&sender))
-            {
-                table.remove(&ip);
+            if let Some(list) = table.get_mut(&ip) {
+                list.retain(|entry| entry.id != session_id);
+                if list.is_empty() {
+                    table.remove(&ip);
+                }
             }
         });
     }
@@ -323,19 +447,40 @@ async fn resolve_target(
 pub(super) async fn serve_udp_associate(
     stream: &mut tokio::net::TcpStream,
     client_addr: SocketAddr,
+    hint: Option<SocketAddr>,
     handle: &ControlPlaneHandle,
     relay: &Arc<UdpRelay>,
     deadline: Instant,
 ) -> anyhow::Result<()> {
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::unbounded_channel::<Datagram>();
+    // RFC 1928 lets the handshake declare the source the client will send
+    // from. The port is honoured only when the declared address is unspecified
+    // or equals the control peer, so a session cannot claim another client's
+    // datagrams by hinting its address.
+    let hint_port = hint
+        .filter(|addr| addr.ip().is_unspecified() || addr.ip() == client_addr.ip())
+        .map(|addr| addr.port())
+        .filter(|port| *port != 0);
     {
         let mut table = relay.sessions.lock().await;
-        table.insert(client_addr.ip(), tx.clone());
+        let list = table.entry(client_addr.ip()).or_default();
+        // A new association using the same (IP, UDP port) key replaces the old
+        // session: dropping its sender closes the old session right away so it
+        // drains only the flows it still owns.
+        if let Some(hinted) = hint_port {
+            list.retain(|entry| entry.port.port() != Some(hinted));
+        }
+        list.push(SessionEntry {
+            id: session_id,
+            port: hint_port.map_or(SourcePort::Unclaimed, SourcePort::Hinted),
+            sender: tx,
+        });
     }
     let _registration = Registration {
         sessions: Arc::clone(&relay.sessions),
         ip: client_addr.ip(),
-        sender: tx,
+        session_id,
     };
 
     // Flows this window opened in the shared pool, keyed by the pool's own
@@ -372,9 +517,27 @@ pub(super) async fn serve_udp_associate(
                 // retired by this window; the pool reclaims it after at most
                 // one idle timeout, and its replies still reach this peer
                 // through the shared relay socket.
-                flows.retain(|_, flow| now.duration_since(flow.last_active) < FLOW_IDLE_TIMEOUT);
+                flows.retain(|(peer, target, _), flow| {
+                    if now.duration_since(flow.last_active) < FLOW_IDLE_TIMEOUT {
+                        return true;
+                    }
+                    relay.release_flow(
+                        (*peer, *target),
+                        session_id,
+                        flow.token,
+                        flow.generation,
+                    );
+                    false
+                });
             }
             datagram = rx.recv() => {
+                // A closed channel means a newer association replaced this one
+                // (or the listener is tearing down): stop serving at once so
+                // buffered datagrams cannot re-claim flows the newer session
+                // already owns.
+                if rx.is_closed() {
+                    break;
+                }
                 let Some((peer, bytes)) = datagram else { break; };
                 let prepared = match parse_udp_datagram(&bytes) {
                     Ok(value) => value,
@@ -420,11 +583,14 @@ pub(super) async fn serve_udp_associate(
                         if let Some(domain) = header_domain {
                             lease.set_socks5_domain(domain);
                         }
+                        let token = lease.decision_token();
+                        let generation = lease.generation();
+                        relay.claim_flow((peer, target), session_id, token, generation);
                         flows.insert(
                             key,
                             WindowFlow {
-                                token: lease.decision_token(),
-                                generation: lease.generation(),
+                                token,
+                                generation,
                                 last_active: Instant::now(),
                             },
                         );
@@ -438,8 +604,26 @@ pub(super) async fn serve_udp_associate(
                         });
                     }
                     EndpointReservation::Enqueued => {
-                        if let Some(flow) = flows.get_mut(&key) {
-                            flow.last_active = Instant::now();
+                        // Joining an endpoint this association did not create:
+                        // record its (token, generation) and take the flow over
+                        // so only the association now driving it can retire it.
+                        match handle.udp_pool.endpoint_identity(peer, target) {
+                            Some((token, generation)) => {
+                                relay.claim_flow((peer, target), session_id, token, generation);
+                                let flow = flows.entry(key).or_insert(WindowFlow {
+                                    token,
+                                    generation,
+                                    last_active: Instant::now(),
+                                });
+                                flow.token = token;
+                                flow.generation = generation;
+                                flow.last_active = Instant::now();
+                            }
+                            None => {
+                                if let Some(flow) = flows.get_mut(&key) {
+                                    flow.last_active = Instant::now();
+                                }
+                            }
                         }
                     }
                     EndpointReservation::CapacityRejected
@@ -458,9 +642,14 @@ pub(super) async fn serve_udp_associate(
     }
 
     for ((peer, target, _), flow) in flows.drain() {
-        handle
-            .udp_pool
-            .close_exact(peer, target, flow.token, flow.generation);
+        // Retire only a flow this session still owns: a newer association may
+        // have taken it over, and killing a live flow it is using would
+        // restart the client's stream (the SOCKS-only stall amplification).
+        if relay.release_flow((peer, target), session_id, flow.token, flow.generation) {
+            handle
+                .udp_pool
+                .close_exact(peer, target, flow.token, flow.generation);
+        }
     }
     Ok(())
 }
@@ -711,12 +900,22 @@ mod tests {
         serve_task: tokio::task::JoinHandle<anyhow::Result<()>>,
         control_client: TcpStream,
         sender: mpsc::UnboundedSender<Datagram>,
+        session_id: u64,
     }
 
     async fn start_associate(
         handle: &ControlPlaneHandle,
         relay: &Arc<UdpRelay>,
         peer: SocketAddr,
+    ) -> AssociateHarness {
+        start_associate_with_hint(handle, relay, peer, None).await
+    }
+
+    async fn start_associate_with_hint(
+        handle: &ControlPlaneHandle,
+        relay: &Arc<UdpRelay>,
+        peer: SocketAddr,
+        hint: Option<SocketAddr>,
     ) -> AssociateHarness {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = listener.local_addr().unwrap();
@@ -729,17 +928,25 @@ mod tests {
             serve_udp_associate(
                 &mut server_stream,
                 peer,
+                hint,
                 &serve_handle,
                 &serve_relay,
                 Instant::now(),
             )
             .await
         });
-        // The session registers its channel before reading datagrams.
-        let sender = tokio::time::timeout(Duration::from_secs(2), async {
+        // The session registers its channel before reading datagrams; the
+        // newest entry for the client IP is the session just started.
+        let (session_id, sender) = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Some(sender) = relay.sessions.lock().await.get(&peer.ip()).cloned() {
-                    return sender;
+                if let Some(entry) = relay
+                    .sessions
+                    .lock()
+                    .await
+                    .get(&peer.ip())
+                    .and_then(|list| list.last())
+                {
+                    return (entry.id, entry.sender.clone());
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -750,6 +957,7 @@ mod tests {
             serve_task,
             control_client,
             sender,
+            session_id,
         }
     }
 
@@ -1041,6 +1249,292 @@ mod tests {
             "retired flow must not be reused by a new association"
         );
         end_associate(harness).await;
+        handle.udp_pool.remove(peer, target);
+    }
+
+    fn routed(table: &mut HashMap<IpAddr, Vec<SessionEntry>>, peer: SocketAddr) -> Option<u64> {
+        // The sender identity is the session id it was registered with.
+        let sender = route_datagram(table, peer)?;
+        table
+            .get(&peer.ip())
+            .and_then(|list| list.iter().find(|entry| entry.sender.same_channel(&sender)))
+            .map(|entry| entry.id)
+    }
+
+    fn test_session(
+        id: u64,
+        port: SourcePort,
+    ) -> (SessionEntry, mpsc::UnboundedReceiver<Datagram>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (SessionEntry { id, port, sender }, receiver)
+    }
+
+    #[test]
+    fn route_claims_unclaimed_port_and_matches_by_ip_port() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (a, _rx_a) = test_session(1, SourcePort::Unclaimed);
+        let (b, _rx_b) = test_session(2, SourcePort::Unclaimed);
+        let mut table = HashMap::from([(ip, vec![a, b])]);
+        let first = route_datagram(&mut table, "127.0.0.1:41001".parse().unwrap()).unwrap();
+        assert!(
+            first.same_channel(&table[&ip][1].sender),
+            "newest unclaimed claims"
+        );
+        assert_eq!(table[&ip][1].port, SourcePort::Claimed(41001));
+        assert_eq!(table[&ip][0].port, SourcePort::Unclaimed);
+        // A datagram from the claimed port always returns to that session.
+        let again = route_datagram(&mut table, "127.0.0.1:41001".parse().unwrap()).unwrap();
+        assert!(again.same_channel(&table[&ip][1].sender));
+        // The other association claims its own port from its first datagram.
+        let other = route_datagram(&mut table, "127.0.0.1:41002".parse().unwrap()).unwrap();
+        assert!(other.same_channel(&table[&ip][0].sender));
+        assert_eq!(table[&ip][0].port, SourcePort::Claimed(41002));
+        // An unknown port with both claimed is dropped.
+        assert!(route_datagram(&mut table, "127.0.0.1:41003".parse().unwrap()).is_none());
+        // Another client IP has no association.
+        assert!(route_datagram(&mut table, "127.0.0.2:41001".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn route_rebinds_hinted_or_single_association_to_observed_port() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        // A declared hint routes exactly; a datagram from another port
+        // re-claims the hinted association.
+        let (hinted, _rx) = test_session(1, SourcePort::Hinted(42001));
+        let mut table = HashMap::from([(ip, vec![hinted])]);
+        assert_eq!(
+            routed(&mut table, "127.0.0.1:42001".parse().unwrap()),
+            Some(1)
+        );
+        assert_eq!(
+            routed(&mut table, "127.0.0.1:42002".parse().unwrap()),
+            Some(1)
+        );
+        assert_eq!(table[&ip][0].port, SourcePort::Claimed(42002));
+        // A lone claimed association follows a NAT rebind to a new port.
+        assert_eq!(
+            routed(&mut table, "127.0.0.1:42003".parse().unwrap()),
+            Some(1)
+        );
+        assert_eq!(table[&ip][0].port, SourcePort::Claimed(42003));
+    }
+
+    /// Two associations from one client IP (different UDP source ports)
+    /// coexist; closing one retires only the flow it created.
+    #[tokio::test]
+    async fn socks5_two_associations_same_ip_close_independently() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer_a: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let peer_b: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        let target_a: SocketAddr = "203.0.113.2:443".parse().unwrap();
+        let target_b: SocketAddr = "203.0.113.3:443".parse().unwrap();
+        let harness_a = start_associate(&handle, &relay, peer_a).await;
+        let harness_b = start_associate(&handle, &relay, peer_b).await;
+        assert_eq!(
+            relay.sessions.lock().await.get(&peer_a.ip()).unwrap().len(),
+            2,
+            "same IP must hold both associations"
+        );
+        harness_a
+            .sender
+            .send((
+                peer_a,
+                socks5_datagram(
+                    &InboundTarget::Ip(target_a.ip()),
+                    target_a.port(),
+                    b"from-a",
+                ),
+            ))
+            .unwrap();
+        harness_b
+            .sender
+            .send((
+                peer_b,
+                socks5_datagram(
+                    &InboundTarget::Ip(target_b.ip()),
+                    target_b.port(),
+                    b"from-b",
+                ),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert!(handle.udp_pool.contains(peer_a, target_a));
+        assert!(handle.udp_pool.contains(peer_b, target_b));
+        end_associate(harness_a).await;
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer_a, target_a)
+        })
+        .await;
+        assert!(
+            handle.udp_pool.contains(peer_b, target_b),
+            "closing A must not retire B's flow"
+        );
+        harness_b
+            .sender
+            .send((
+                peer_b,
+                socks5_datagram(&InboundTarget::Ip(target_b.ip()), target_b.port(), b"more"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 3
+        })
+        .await;
+        end_associate(harness_b).await;
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer_b, target_b)
+        })
+        .await;
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+    }
+
+    /// A new association declaring the same UDP source port in its handshake
+    /// replaces the older session: the old one ends without its control TCP
+    /// closing, and the new one serves that source port.
+    #[tokio::test]
+    async fn socks5_hinted_association_replaces_old_session() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness_a = start_associate(&handle, &relay, peer).await;
+        // The dispatcher claims A's source port from its first datagram; the
+        // injection below bypasses it, so claim explicitly.
+        {
+            let mut table = relay.sessions.lock().await;
+            assert!(
+                route_datagram(&mut table, peer)
+                    .is_some_and(|sender| sender.same_channel(&harness_a.sender))
+            );
+        }
+        harness_a
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        assert!(handle.udp_pool.contains(peer, target));
+        let harness_b = start_associate_with_hint(&handle, &relay, peer, Some(peer)).await;
+        // The registry now holds only the new association on that port.
+        {
+            let table = relay.sessions.lock().await;
+            let list = table.get(&peer.ip()).unwrap();
+            assert_eq!(list.len(), 1, "the replaced session is deregistered");
+            assert_eq!(list[0].id, harness_b.session_id);
+        }
+        // The harness keeps its own sender clone; production holds only the
+        // registry's, which replacement dropped. Releasing it lets the old
+        // session notice the closed channel and return before its TCP closes.
+        let AssociateHarness {
+            serve_task,
+            control_client,
+            sender,
+            ..
+        } = harness_a;
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(2), serve_task)
+            .await
+            .expect("replaced session did not return")
+            .unwrap()
+            .unwrap();
+        drop(control_client);
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer, target)
+        })
+        .await;
+        harness_b
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"again"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        end_associate(harness_b).await;
+        handle.udp_pool.remove(peer, target);
+    }
+
+    /// A session whose flow was taken over by a newer association must not
+    /// retire that flow when it closes.
+    #[tokio::test]
+    async fn socks5_close_spares_flow_claimed_by_newer_association() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let (token, generation) = handle
+            .udp_pool
+            .endpoint_identity(peer, target)
+            .expect("the association must have a live endpoint");
+        // A newer association enqueues onto the same endpoint (what the
+        // Enqueued path does) and takes the flow over.
+        let newer = harness.session_id + 1;
+        relay.claim_flow((peer, target), newer, token, generation);
+        end_associate(harness).await;
+        assert!(
+            handle.udp_pool.contains(peer, target),
+            "the old association's close must not retire a flow a newer one owns"
+        );
+        assert!(relay.release_flow((peer, target), newer, token, generation));
+        handle.udp_pool.close_exact(peer, target, token, generation);
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer, target)
+        })
+        .await;
         handle.udp_pool.remove(peer, target);
     }
 }

@@ -994,3 +994,41 @@ async fn shared_source_keeps_endpoint_slot_while_an_attachment_outlives_the_last
     assert_eq!(f.live.load(Ordering::SeqCst), 0);
     f.shutdown().await;
 }
+
+/// A shared-source flow that keeps sending while nothing comes back stays
+/// alive: the second datagram moves the driver to REPLY_IDLE_TIMEOUT and
+/// every send renews both the flow driver and the owner receiver.
+#[tokio::test(start_paused = true)]
+async fn shared_source_flow_sending_without_reply_survives_no_reply_timeout() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    // One datagram at t=0: NO_REPLY_TIMEOUT would retire the probe at 6s.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    f.enqueue(client, target, b"second");
+    transport.wait_sent(2).await;
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !endpoint.dead.load(Ordering::Acquire),
+        "a source flow that kept sending must not hit NO_REPLY_TIMEOUT"
+    );
+    assert!(f.pool.contains(client, target));
+    // Keep sending across more than REPLY_IDLE_TIMEOUT in total.
+    for expected in 3..=5 {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        f.enqueue(client, target, b"steady");
+        transport.wait_sent(expected).await;
+    }
+    tokio::task::yield_now().await;
+    assert!(
+        !endpoint.dead.load(Ordering::Acquire),
+        "continuous sends must keep the source flow alive"
+    );
+    assert!(f.pool.contains(client, target));
+    assert!(!f.pool.sources.is_empty());
+    tokio::time::resume();
+    drop((endpoint, transport));
+    f.shutdown().await;
+}
