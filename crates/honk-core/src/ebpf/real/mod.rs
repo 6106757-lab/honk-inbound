@@ -15,8 +15,8 @@ use tracing::{debug, info, warn};
 use super::TcpSocketOwnership;
 use super::retirement::AuxDeleteTally;
 use super::{
-    EbpfBackend, FlowExpiryHint, RETIRE_BATCH_CAPACITY, RETIRE_FENCE_MAP, RetireCounts,
-    RetireError, RetireKind, RetireOutcome, RetireRequest, UDP_DECISION_SEQUENCE_MAP,
+    EbpfBackend, FlowCreated, FlowExpiryHint, RETIRE_BATCH_CAPACITY, RETIRE_FENCE_MAP,
+    RetireCounts, RetireError, RetireKind, RetireOutcome, RetireRequest, UDP_DECISION_SEQUENCE_MAP,
     UdpDecisionCommitResult, UdpDecisionSequenceStatus, UdpDecisionTransition,
     probe::BatchCapability, validate_udp_decision_transition,
 };
@@ -127,6 +127,7 @@ pub struct RealEbpfBackend {
     /// Background task that drains EVENT_RINGBUF (DaeEvent) into the log.
     event_flush_handle: Option<tokio::task::JoinHandle<()>>,
     expiry_hints: Option<tokio::sync::mpsc::Receiver<FlowExpiryHint>>,
+    flow_created: Option<tokio::sync::mpsc::Receiver<FlowCreated>>,
     retirement_grace_inner: AyaArray<AyaMapData, u32>,
     retirement_owner: u64,
     retirement_failed: bool,
@@ -767,6 +768,10 @@ impl EbpfBackend for RealEbpfBackend {
 
     fn take_expiry_hints(&mut self) -> Option<tokio::sync::mpsc::Receiver<FlowExpiryHint>> {
         self.expiry_hints.take()
+    }
+
+    fn take_flow_created_events(&mut self) -> Option<tokio::sync::mpsc::Receiver<FlowCreated>> {
+        self.flow_created.take()
     }
 
     fn verify_udp_decision_sequence(&self) -> anyhow::Result<()> {

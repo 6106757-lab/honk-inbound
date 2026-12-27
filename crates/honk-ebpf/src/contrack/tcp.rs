@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     auxiliary::auxiliary_expired,
-    event::{send_dae_event, send_flow_expired},
+    event::{send_dae_event, send_flow_created, send_flow_expired},
     maps::{
         CONN_STATE_MAP, CONNTRACK_ARGS_MAP, TCP_PUBLISHING, increment_bpf_stat, tuple_retiring,
     },
@@ -319,6 +319,12 @@ fn observe_tcp(
             return core::ptr::null_mut();
         }
     }
+    if fin_rst && unsafe { (*output).state } == TcpState::TcpStateClosing as u8 {
+        // An established tuple entered CLOSING: its deadline shortens from the
+        // 120 s active backstop to 10 s, so re-arm the userspace expiry queue
+        // for this incarnation (one event per closing transition, not per packet).
+        send_flow_created(key, incarnation);
+    }
     output
 }
 
@@ -392,6 +398,9 @@ fn publish_fresh_tcp(
         );
         return core::ptr::null_mut();
     }
+    // The tuple's conn-state now belongs to this fresh incarnation: arm the
+    // userspace deadline queue once (never per packet).
+    send_flow_created(key, incarnation);
     output
 }
 
