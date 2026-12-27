@@ -594,10 +594,6 @@ async fn score_quic_probe(
         probe_interval,
     )?;
     let reporter = Some(reporter);
-    let target_domain = match &target.identity {
-        ScoreTarget::Domain { .. } => Some(target.host.as_str()),
-        ScoreTarget::Socket(_) => None,
-    };
     let start = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
     let mut measurement = HealthMeasurement::Mixed;
@@ -608,7 +604,12 @@ async fn score_quic_probe(
                 runtime.scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
                     Arc::clone(&runtime),
                     target.addr,
-                    target_domain,
+                    // Pin the transport dial to the resolved `target.addr`
+                    // (V4 or V6): SNI still comes from `target.host` in
+                    // `quic_handshake_probe`, while a domain override would
+                    // let the node resolve the host itself and ignore the
+                    // family this probe records.
+                    None,
                     connect_timeout,
                 ))),
             ))
