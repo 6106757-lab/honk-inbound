@@ -10,6 +10,7 @@
 //! CONNECT is a tunnel: it returns after the relay ends.
 
 use super::super::connection::ControlPlaneHandle;
+use super::super::sockets::arm_client_liveness;
 use super::dial::{InboundDial, InboundDialError};
 use super::http::{self, CONNECT_ESTABLISHED};
 use super::param::{self, ClientParam, InboundTarget, ProtoError, ReadBuffer};
@@ -22,7 +23,6 @@ use honk_config::ListenerConfig;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -146,36 +146,6 @@ impl Drop for Tracked {
         self.retire();
     }
 }
-
-/// Listener sockets have no eBPF janitor. A client that vanishes without
-/// FIN/RST (cellular handover, radio drop) must therefore be detected by the
-/// kernel, not by a userspace timer. Keepalive covers the idle case;
-/// `TCP_USER_TIMEOUT` bounds how long unacknowledged upstream data may pin a
-/// relay. There is no userspace idle watchdog here: a live long-lived
-/// connection that carries no application bytes (push, keep-alive) must not
-/// be cut, and a dead peer is reported by the kernel instead.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn arm_client_liveness(stream: &TcpStream) {
-    let sock = socket2::SockRef::from(stream);
-    if let Err(error) = sock.set_keepalive(true) {
-        tracing::debug!(%error, "入站连接 keepalive 开启失败");
-        return;
-    }
-    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let keepalive = keepalive
-        .with_interval(Duration::from_secs(10))
-        .with_retries(3);
-    if let Err(error) = sock.set_tcp_keepalive(&keepalive) {
-        tracing::debug!(%error, "入站连接 keepalive 参数失败");
-    }
-    if let Err(error) = sock.set_tcp_user_timeout(Some(Duration::from_secs(120))) {
-        tracing::debug!(%error, "入站连接 user timeout 设置失败");
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn arm_client_liveness(_stream: &TcpStream) {}
 
 pub(super) async fn serve_mixed_connection(
     stream: TcpStream,
@@ -440,6 +410,7 @@ mod tests {
     use crate::routing::Router;
     use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
     use honk_config::types::NodeProtocol;
+    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 

@@ -20,7 +20,7 @@ use honk_ebpf_common::{
     RoutingMeta, TASK_COMM_LEN,
     conn::{
         ConnState, FLOW_INCARNATION_MAX, TCP_CONN_STATE_CLOSING_TIMEOUT_NS, TcpState,
-        UDP_CONN_STATE_TIMEOUT_NS, UdpDecisionState,
+        UdpDecisionState, udp_conn_state_expired_at,
     },
     redirect_need::TuplesKey,
 };
@@ -113,12 +113,12 @@ impl ConntrackArgs {
                 ((&raw mut (*self).pname).cast::<u64>()).write_unaligned(0); // Z @20
             }
             (&raw mut (*self).trace_id).write_unaligned(0); // Z @36
-            (
-                (&raw mut (*self).tcp_syn_isn).cast::<u64>()).write_unaligned(0, // Z @48 isn+tcp_padding
+            ((&raw mut (*self).tcp_syn_isn).cast::<u64>()).write_unaligned(
+                0, // Z @48 isn+tcp_padding
             );
             // flags is fully defined here: the three presence bits only.
-            (
-                &raw mut (*self).flags).write_unaligned((has_routing as u8) * CT_ARGS_HAS_ROUTING
+            (&raw mut (*self).flags).write_unaligned(
+                (has_routing as u8) * CT_ARGS_HAS_ROUTING
                     | (has_mac as u8) * CT_ARGS_HAS_MAC
                     | (has_pname as u8) * CT_ARGS_HAS_PNAME,
             ); // R/Z @0
@@ -265,8 +265,7 @@ pub(crate) fn available_tuple_lifecycle(
             && now.saturating_sub(state.last_seen_ns) > TCP_CONN_STATE_CLOSING_TIMEOUT_NS
             && !tcp_live_pinned(state.incarnation)
     } else {
-        state.state == UdpDecisionState::Aborted as u8
-            || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS
+        udp_conn_state_expired_at(state.state, state.meta_raw, state.last_seen_ns, now)
     };
     if expired {
         send_flow_expired(key, state.incarnation);

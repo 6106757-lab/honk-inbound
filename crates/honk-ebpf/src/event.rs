@@ -74,6 +74,42 @@ pub fn send_dae_event(
     0
 }
 
+/// Write one flow-lifecycle event for `key` into the ring buffer.
+///
+/// Shared by the advisory `FlowExpired` hint and the once-per-flow
+/// `FlowCreated` notification. Zero-only stores (pid, pname, outbound, pad)
+/// are interleaved with the runtime stores; both event types are nonzero, so
+/// `type_` is a barrier too.
+#[inline(always)]
+fn write_flow_event(
+    type_: u32,
+    key: &honk_ebpf_common::redirect_need::TuplesKey,
+    incarnation: u64,
+    now: u64,
+) -> bool {
+    let Some(mut reservation) = EVENT_RINGBUF.reserve(0) else {
+        return false;
+    };
+    let p: *mut DaeEvent = reservation.as_mut_ptr();
+    unsafe {
+        (&raw mut (*p).timestamp).write_unaligned(now); // R
+        ((&raw mut (*p).pname).cast::<u64>().add(1)).write_unaligned(0); // Z @24
+        (&raw mut (*p).incarnation).write_unaligned(incarnation); // R
+        core::ptr::addr_of_mut!((*p).sip).write(key.src_ip.u6_addr32); // R
+        ((&raw mut (*p).pname).cast::<u64>()).write_unaligned(0); // Z @16
+        core::ptr::addr_of_mut!((*p).dip).write(key.dst_ip.u6_addr32); // R
+        (&raw mut (*p).pid).write_unaligned(0); // Z @12
+        (&raw mut (*p).outbound).write_unaligned(0); // Z @32
+        (&raw mut (*p).type_).write_unaligned(type_); // R (nonzero)
+        (&raw mut (*p).pad).write_unaligned([0; 2]); // Z @34
+        (&raw mut (*p).l4proto).write_unaligned(key.l4proto); // R
+        (&raw mut (*p).sport).write_unaligned(key.src_port); // R
+        (&raw mut (*p).dport).write_unaligned(key.dst_port); // R
+    }
+    reservation.submit(0);
+    true
+}
+
 /// At most one advisory hint per tuple owner per second on each CPU while
 /// cached. Physical reclamation always belongs to fenced userspace retirement.
 /// Suppression is recorded only once the ring accepted the hint, so a full ring
@@ -89,30 +125,14 @@ pub fn send_flow_expired(key: &honk_ebpf_common::redirect_need::TuplesKey, incar
             return;
         }
     }
-    let Some(mut reservation) = EVENT_RINGBUF.reserve(0) else {
+    if !write_flow_event(
+        honk_ebpf_common::event::DaeEventType::FlowExpired as u32,
+        key,
+        incarnation,
+        now,
+    ) {
         return;
-    };
-    let p: *mut DaeEvent = reservation.as_mut_ptr();
-    unsafe {
-        // Zero-only stores (pid, pname, outbound, pad) are interleaved with
-        // the runtime stores; FlowExpired != 0 so type_ is a barrier too.
-        (&raw mut (*p).timestamp).write_unaligned(now); // R
-        ((&raw mut (*p).pname).cast::<u64>().add(1)).write_unaligned(0); // Z @24
-        (&raw mut (*p).incarnation).write_unaligned(incarnation); // R
-        core::ptr::addr_of_mut!((*p).sip).write(key.src_ip.u6_addr32); // R
-        ((&raw mut (*p).pname).cast::<u64>()).write_unaligned(0); // Z @16
-        core::ptr::addr_of_mut!((*p).dip).write(key.dst_ip.u6_addr32); // R
-        (&raw mut (*p).pid).write_unaligned(0); // Z @12
-        (&raw mut (*p).outbound).write_unaligned(0); // Z @32
-        (
-            &raw mut (*p).type_).write_unaligned(honk_ebpf_common::event::DaeEventType::FlowExpired as u32,
-        ); // R (nonzero)
-        (&raw mut (*p).pad).write_unaligned([0; 2]); // Z @34
-        (&raw mut (*p).l4proto).write_unaligned(key.l4proto); // R
-        (&raw mut (*p).sport).write_unaligned(key.src_port); // R
-        (&raw mut (*p).dport).write_unaligned(key.dst_port); // R
     }
-    reservation.submit(0);
     if let Some(previous) = FLOW_EXPIRY_HINT.get_ptr_mut(key) {
         let previous = unsafe { &mut *previous };
         previous.incarnation = incarnation;
@@ -127,4 +147,21 @@ pub fn send_flow_expired(key: &honk_ebpf_common::redirect_need::TuplesKey, incar
             0,
         );
     }
+}
+
+/// Announce one newly installed conn-state incarnation.
+///
+/// Emitted once when a flow's `CONN_STATE_MAP` entry is created (and when a
+/// TCP flow enters CLOSING, shortening its deadline) — never per packet.
+/// Userspace uses it to arm its deadline-sorted expiry queue; a lost ring
+/// reservation only leaves that flow to the janitor backstop.
+#[inline(never)]
+pub fn send_flow_created(key: &honk_ebpf_common::redirect_need::TuplesKey, incarnation: u64) {
+    let now = unsafe { bpf_ktime_get_ns() };
+    let _ = write_flow_event(
+        honk_ebpf_common::event::DaeEventType::FlowCreated as u32,
+        key,
+        incarnation,
+        now,
+    );
 }
