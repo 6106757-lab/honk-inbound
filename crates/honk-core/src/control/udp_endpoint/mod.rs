@@ -405,6 +405,17 @@ impl UdpEndpoint {
         self.notify_activity();
     }
 
+    /// A send dropped as local congestion still proves the sender is active:
+    /// refresh the idle/NAT clocks and the source owner receiver without
+    /// counting a delivered datagram.
+    fn note_send_activity(&self) {
+        self.refresh();
+        self.notify_activity();
+        if let EndpointTransport::Source(source) = &self.transport {
+            source.note_send_activity();
+        }
+    }
+
     /// Record a reply that reached this endpoint but did not match its own
     /// flow tuple (foreign source or unexpected peer). It counts as activity
     /// for the flow without claiming the first-delivery reply milestone.
@@ -580,12 +591,6 @@ impl UdpEndpoint {
         match &self.transport {
             EndpointTransport::Flow(_) => None,
             EndpointTransport::Source(source) => Some(source.uplink_stall()),
-        }
-    }
-
-    fn source_flow_idle_expired(&self) {
-        if let EndpointTransport::Source(source) = &self.transport {
-            source.flow_idle_expired();
         }
     }
 
