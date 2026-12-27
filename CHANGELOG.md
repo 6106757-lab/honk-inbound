@@ -6,6 +6,24 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.4-rc.3] - 2026-12-28
+
+### Changed
+
+- Point the embedded doona panel at v0.1.3 (210f569a).
+- Real-traffic failures now need six consecutive failures to mark a node dead (probe-based death stays at three), so a short burst of failed or reset flows no longer isolates a healthy node and tears down its live calls.
+- Subscription, geodata and external UI downloads request `Accept-Encoding: gzip, br` and stream-decode the response under the existing wire and plaintext size caps.
+
+### Fixed
+
+- A node death in one address family no longer retires the other family's UDP work: a `(DataUdp, V6)` death removes only V6-attributed pooled UDP endpoints and V6-destination tracked rows, leaving live V4 flows (such as Telegram calls) and their endpoints untouched; the UDP sibling-domain shield also covers only the same address family.
+- UDP health probes report the address family they actually probed (DNS check target or Score QUIC target): a V4-only probe no longer marks V6 alive and a V4 failure no longer condemns V6, ending the V4-probe → V6-alive → V6 error → death → V4 kill loop on IPv4-only nodes.
+- UDP reply-idle and no-reply timeouts no longer charge node traffic health or escalate to sibling flows: only real transport errors do, while congestion and live dropped replies keep the idle clocks fresh.
+- Linux kernels with two-segment release strings (such as `7.4` or `7.4-rc1`) now attach TCX classifiers and FD-owned cgroup BPF links directly instead of falling back to legacy netlink TC or `BPF_PROG_ATTACH`, and parse kernel release strings without failing or truncating the patch version.
+- A DNS over TCP or TLS query retries on a new connection when the reused one fails, instead of on another idle one that the upstream may have closed as well.
+- `POST /api/v1/config/validate` accepts JSON bodies up to 1 MiB instead of 64 KiB, so a configuration spread over several files can be checked in one request.
+- Routing parenthesis errors point to the start of the unfinished statement or to the line with the extra closing parenthesis.
+
 ## [0.2.4-rc.2] - 2026-12-27
 
 ### Fixed
@@ -465,7 +483,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.2...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.3...HEAD
+[0.2.4-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.2...v0.2.4-rc.3
 [0.2.4-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.1...v0.2.4-rc.2
 [0.2.4-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.3...v0.2.4-rc.1
 [0.2.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.4...v0.2.3
