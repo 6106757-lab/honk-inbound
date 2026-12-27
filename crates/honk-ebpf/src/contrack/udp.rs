@@ -114,6 +114,25 @@ pub fn abort_udp_preparing(key: &TuplesKey, incarnation: u64, actual_token: u32)
 }
 
 #[inline(always)]
+fn populate_udp_conn_state_at(
+    conn: &mut ConnState,
+    meta: RoutingMeta,
+    mac: &[u8; 6],
+    state: UdpDecisionState,
+    decision_token: u32,
+    incarnation: u64,
+    now_ns: u64,
+) {
+    *conn = unsafe { core::mem::zeroed() };
+    conn.state = state as u8;
+    conn.decision_token = decision_token;
+    conn.incarnation = incarnation;
+    conn.last_seen_ns = now_ns;
+    conn.meta = meta;
+    conn.mac.copy_from_slice(mac);
+}
+
+#[inline(always)]
 pub fn populate_udp_conn_state(
     conn: &mut ConnState,
     meta: RoutingMeta,
@@ -122,13 +141,15 @@ pub fn populate_udp_conn_state(
     decision_token: u32,
     incarnation: u64,
 ) {
-    *conn = unsafe { core::mem::zeroed() };
-    conn.state = state as u8;
-    conn.decision_token = decision_token;
-    conn.incarnation = incarnation;
-    conn.last_seen_ns = unsafe { bpf_ktime_get_ns() };
-    conn.meta = meta;
-    conn.mac.copy_from_slice(mac);
+    populate_udp_conn_state_at(
+        conn,
+        meta,
+        mac,
+        state,
+        decision_token,
+        incarnation,
+        unsafe { bpf_ktime_get_ns() },
+    );
 }
 
 /// Allocate each generation-tagged mark token once until userspace rotates it.
@@ -213,13 +234,14 @@ pub fn recycle_expired_direct_cache(key: &TuplesKey, mac: &[u8; 6]) -> u64 {
     if recyclable {
         // The lock word stays untouched: only the published state is reset to
         // an unpublished Preparing claim owned by the new incarnation.
-        populate_udp_conn_state(
+        populate_udp_conn_state_at(
             state,
             RoutingMeta { raw: 0 },
             mac,
             UdpDecisionState::Preparing,
             0,
             incarnation,
+            now_ns,
         );
     }
     unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
