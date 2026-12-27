@@ -33,8 +33,10 @@ struct Sent {
 struct MemoryTransport {
     live: Arc<AtomicUsize>,
     sent: Mutex<Vec<Sent>>,
+    send_attempts: AtomicUsize,
     fixed_target_sends: AtomicUsize,
     fail_send: AtomicBool,
+    congested: AtomicBool,
     stall_before_admission: AtomicBool,
     cancelled_sends: AtomicUsize,
     stall_mid_frame: AtomicBool,
@@ -50,8 +52,10 @@ impl MemoryTransport {
         Arc::new(Self {
             live: Arc::clone(live),
             sent: Mutex::new(Vec::new()),
+            send_attempts: AtomicUsize::new(0),
             fixed_target_sends: AtomicUsize::new(0),
             fail_send: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
             stall_before_admission: AtomicBool::new(false),
             cancelled_sends: AtomicUsize::new(0),
             stall_mid_frame: AtomicBool::new(false),
@@ -59,6 +63,24 @@ impl MemoryTransport {
             inject,
             replies: tokio::sync::Mutex::new(replies),
         })
+    }
+
+    fn set_congestion(&self, congested: bool) {
+        self.congested.store(congested, Ordering::SeqCst);
+    }
+
+    fn send_attempts(&self) -> usize {
+        self.send_attempts.load(Ordering::SeqCst)
+    }
+
+    async fn wait_send_attempts(&self, count: usize) {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while self.send_attempts() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("transport did not receive the datagram attempt");
     }
 
     fn reply(&self, peer: SocketAddr, data: &[u8]) {
@@ -134,6 +156,7 @@ impl MultiTargetTransport for MemoryTransport {
         confirmed: bool,
         admitted: Option<&AtomicBool>,
     ) -> io::Result<()> {
+        self.send_attempts.fetch_add(1, Ordering::SeqCst);
         if self.torn.load(Ordering::SeqCst) {
             return Err(honk_outbound::proxy::FrameInterrupted.into());
         }
@@ -145,6 +168,12 @@ impl MultiTargetTransport for MemoryTransport {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "memory transport closed",
+            ));
+        }
+        if self.congested.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "memory transport congested",
             ));
         }
         if self.stall_before_admission.load(Ordering::SeqCst) {
@@ -1028,6 +1057,209 @@ async fn shared_source_flow_sending_without_reply_survives_no_reply_timeout() {
     );
     assert!(f.pool.contains(client, target));
     assert!(!f.pool.sources.is_empty());
+    tokio::time::resume();
+    drop((endpoint, transport));
+    f.shutdown().await;
+}
+
+/// A one-shot source flow's idle expiry retires only that flow: it must
+/// neither charge the node's DataUdp health nor tear down an active sibling
+/// view under the same SourceOwner.
+#[tokio::test(start_paused = true)]
+async fn shared_source_idle_flow_timeout_keeps_active_sibling_and_node_health() {
+    let f = Fixture::new(false, 8).await;
+    let (client, a, b) = (f.client(), f.target(0), f.target(1));
+    let ea = f.flow(0, b"a-first").await;
+    let eb = f.flow(1, b"b-first").await;
+    let transport = f.transport();
+    for _ in 0..2 {
+        f.alive
+            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+    }
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
+    );
+    // B keeps sending, so it is long-lived and still active when A's
+    // one-shot probe reaches NO_REPLY_TIMEOUT.
+    f.enqueue(client, b, b"b-second");
+    transport.wait_sent(3).await;
+    f.wait_until("sibling send to finish", || {
+        eb.upload.load(Ordering::Relaxed) == 15
+    })
+    .await;
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    f.wait_until("idle flow to retire", || ea.dead.load(Ordering::Acquire))
+        .await;
+    tokio::task::yield_now().await;
+    assert!(
+        !f.pool.endpoints.contains_key(&EndpointKey::new(client, a)),
+        "the timed-out flow must leave the pool"
+    );
+    assert!(
+        !eb.dead.load(Ordering::Acquire)
+            && f.pool.endpoints.contains_key(&EndpointKey::new(client, b)),
+        "the idle timeout must not retire the active sibling"
+    );
+    assert!(
+        !f.pool.sources.is_empty(),
+        "the shared owner must stay alive for its active sibling"
+    );
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
+        "an idle flow timeout must not supply the third DataUdp failure"
+    );
+    assert_eq!(
+        f.alive
+            .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
+            .len(),
+        2,
+        "only the two injected failures are recorded"
+    );
+    // The sibling still carries traffic and its replies are delivered.
+    f.enqueue(client, b, b"b-after-a");
+    transport.wait_sent(4).await;
+    transport.reply(b, b"b-reply");
+    assert_eq!(received(&f.client).await, (b"b-reply".to_vec(), b));
+    assert!(eb.has_reply());
+    drop((ea, eb, transport));
+    f.shutdown().await;
+}
+
+/// Congestion drops still prove the source is sending: they must refresh the
+/// flow sender, the owner receiver, and the endpoint clocks instead of idling
+/// out a busy flow under sustained back-pressure.
+#[tokio::test(start_paused = true)]
+async fn shared_source_congested_sends_refresh_idle_deadlines() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    for _ in 0..2 {
+        f.alive
+            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+    }
+    // A second delivered datagram moves the flow to the 120s deadline.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    f.enqueue(client, target, b"second");
+    transport.wait_sent(2).await;
+    f.wait_until("second send to finish", || {
+        endpoint.upload.load(Ordering::Relaxed) == 11
+    })
+    .await;
+    transport.set_congestion(true);
+    let mut attempts = transport.send_attempts();
+    let mut epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        f.enqueue(client, target, b"congested");
+        attempts += 1;
+        transport.wait_send_attempts(attempts).await;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while endpoint.reply_epoch.load(Ordering::Acquire) == epoch {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a congestion drop must refresh endpoint activity");
+        epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+        // Let the sender and receiver tasks observe the activity epoch and
+        // reset their deadlines before the next clock jump.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !endpoint.dead.load(Ordering::Acquire) && f.pool.contains(client, target),
+            "congested sends must keep the source flow alive"
+        );
+        assert!(
+            !f.pool.sources.is_empty(),
+            "congested sends must keep the owner receiver alive"
+        );
+    }
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
+        "congestion is local, not node health evidence"
+    );
+    assert_eq!(
+        f.alive
+            .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
+            .len(),
+        2
+    );
+    // Clearing congestion delivers on the same flow again.
+    transport.set_congestion(false);
+    f.enqueue(client, target, b"delivered");
+    transport.wait_sent(3).await;
+    f.wait_until("delivered send to finish", || {
+        endpoint.upload.load(Ordering::Relaxed) == 20
+    })
+    .await;
+    tokio::time::resume();
+    drop((endpoint, transport));
+    f.shutdown().await;
+}
+
+/// A reply that matches a live endpoint but is dropped (its peer family does
+/// not match the client's) still proves traffic is flowing: it must renew the
+/// endpoint and owner idle clocks without counting as a delivered reply.
+#[tokio::test(start_paused = true)]
+async fn shared_source_dropped_live_reply_keeps_flow_alive() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    let mapped_peer = SocketAddr::new(
+        std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        target.port(),
+    );
+    assert!(mapped_peer.is_ipv6() && client.is_ipv4());
+    for step in 0..6 {
+        // First dropped reply lands before NO_REPLY_TIMEOUT (6s); later ones
+        // are spaced well under REPLY_IDLE_TIMEOUT so only a refreshed clock
+        // can keep the flow alive past the original 120s deadline.
+        let step_wait = if step == 0 { 1 } else { 100 };
+        tokio::time::advance(Duration::from_secs(step_wait)).await;
+        let before = endpoint.reply_epoch.load(Ordering::Acquire);
+        transport.reply(mapped_peer, b"dropped-live");
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while endpoint.reply_epoch.load(Ordering::Acquire) == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a dropped live reply must refresh endpoint activity");
+        // Let the sender driver observe the activity epoch and reset its own
+        // deadline before the next clock jump.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !endpoint.dead.load(Ordering::Acquire) && f.pool.contains(client, target),
+            "step {step}: dropped live replies must keep the flow alive"
+        );
+        assert!(
+            !f.pool.sources.is_empty(),
+            "step {step}: dropped live replies must keep the owner receiver alive"
+        );
+    }
+    assert!(
+        !endpoint.has_reply(),
+        "a dropped reply must not count as a delivered reply"
+    );
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
+        "dropped replies are not node health evidence"
+    );
+    assert!(
+        f.alive
+            .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
+            .is_empty()
+    );
+    no_reply(&f.client).await;
     tokio::time::resume();
     drop((endpoint, transport));
     f.shutdown().await;
