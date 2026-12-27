@@ -17,6 +17,8 @@ Entries live in [changes/](changes/) until release.
 - Pure kernel direct-offload UDP cache entries expire after 20 s and are rebuilt in place on the next packet.
 - TPROXY accepted sockets share one client liveness policy with mixed listeners (60 s idle, 10 s x 3 keepalive, 120 s TCP_USER_TIMEOUT).
 - A SOCKS5 `UDP ASSOCIATE` control connection clears the TCP keepalive when the association is established: the control channel carries no data by protocol, so a live association whose traffic all runs over UDP is no longer reaped after 90 s of keepalive silence. EOF/RST still ends the association at once, and its UDP flows retire on their own idle timeout.
+- A UDP flow is kept alive by traffic in either direction: successful sends reset the idle timer alongside replies, so a one-way stream that keeps sending is no longer retired for lack of a reply. The 6 s timeout stays only for a single probe datagram with no reply; a flow that has seen a reply or sent a second datagram gets the 120 s idle timeout.
+- SOCKS5 `UDP ASSOCIATE` sessions are keyed by client IP and UDP source port, so several associations from one client coexist (an association declaring an existing port replaces and closes the old one), and each association closes only the flows it owns, so an old association no longer retires a flow a newer one is using. At the 256-flow session cap the least recently active window record is evicted — releasing only its claim while the pooled flow stays alive to rejoin without redialing — instead of dropping the new datagram.
 
 ## [0.2.4-rc.1] - 2026-12-22
 
