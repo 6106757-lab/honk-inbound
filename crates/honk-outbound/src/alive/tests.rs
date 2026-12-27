@@ -2264,16 +2264,24 @@ async fn udp_v4_probe_success_does_not_mark_v6_alive() {
     let set = AliveDialerSet::new();
     // Unregistered → outside the grace period, so the V6 probe failures
     // below count immediately.
-    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+    let mut v6_failures = [0usize; 2];
+    for (slot, domain) in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
+        .into_iter()
+        .enumerate()
+    {
         for _ in 0..3 {
             set.mark_dead_for(id(1), domain, IpVersion::V6);
         }
         assert!(!set.is_alive_for(id(1), domain, IpVersion::V6));
+        v6_failures[slot] = set.get_probe_history(id(1), domain, IpVersion::V6).len();
     }
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(42))));
 
     assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+    for (slot, domain) in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
+        .into_iter()
+        .enumerate()
+    {
         assert!(
             set.is_alive_for(id(1), domain, IpVersion::V4),
             "{domain:?}/V4 must be marked alive by the V4 probe"
@@ -2282,10 +2290,13 @@ async fn udp_v4_probe_success_does_not_mark_v6_alive() {
             !set.is_alive_for(id(1), domain, IpVersion::V6),
             "a V4-only UDP probe must not revive {domain:?}/V6"
         );
-        assert!(
-            set.get_probe_history(id(1), domain, IpVersion::V6)
-                .is_empty()
+        let history = set.get_probe_history(id(1), domain, IpVersion::V6);
+        assert_eq!(
+            history.len(),
+            v6_failures[slot],
+            "the V4 probe must add no V6 probe record"
         );
+        assert!(history.iter().all(|record| !record.success));
         assert_eq!(set.get_last_latency(id(1), domain, IpVersion::V6), None);
     }
 }
@@ -2332,22 +2343,34 @@ async fn udp_v6_probe_success_marks_only_v6_alive() {
     let set = AliveDialerSet::new();
     // Unregistered → outside the grace period, so the V4 probe failures
     // below count immediately.
-    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+    let mut v4_failures = [0usize; 2];
+    for (slot, domain) in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
+        .into_iter()
+        .enumerate()
+    {
         for _ in 0..3 {
             set.mark_dead_for(id(1), domain, IpVersion::V4);
         }
         assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
+        v4_failures[slot] = set.get_probe_history(id(1), domain, IpVersion::V4).len();
     }
     set.set_udp_probe(Arc::new(MockUdpProber::ok_v6(Duration::from_millis(42))));
 
     assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+    for (slot, domain) in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
+        .into_iter()
+        .enumerate()
+    {
         assert!(set.is_alive_for(id(1), domain, IpVersion::V6));
         assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
-        assert!(
-            set.get_probe_history(id(1), domain, IpVersion::V4)
-                .is_empty()
+        let history = set.get_probe_history(id(1), domain, IpVersion::V4);
+        assert_eq!(
+            history.len(),
+            v4_failures[slot],
+            "the V6 probe must add no V4 probe record"
         );
+        assert!(history.iter().all(|record| !record.success));
+        assert_eq!(set.get_last_latency(id(1), domain, IpVersion::V4), None);
     }
 }
 
