@@ -412,6 +412,34 @@ struct WindowFlow {
     last_active: Instant,
 }
 
+/// Window record key: peer, resolved target and the optional header domain
+/// that distinguishes routing hints for the same tuple.
+type WindowFlowKey = (SocketAddr, SocketAddr, Option<String>);
+
+/// Evict the window record that has been idle longest when the window is at
+/// `MAX_FLOWS_PER_SESSION`, returning the evicted flow's tuple. Only this
+/// window's bookkeeping and its claim are removed: the pooled flow stays
+/// alive until the pool's own idle timeout, and a later datagram for it
+/// rejoins through the `Enqueued` path without redialing.
+fn evict_oldest_window_flow(
+    flows: &mut HashMap<WindowFlowKey, WindowFlow>,
+    relay: &UdpRelay,
+    session_id: u64,
+) -> Option<(SocketAddr, SocketAddr)> {
+    let oldest = flows
+        .iter()
+        .min_by_key(|(_, flow)| flow.last_active)
+        .map(|(key, _)| (key.0, key.1, key.2.clone()))?;
+    let flow = flows.remove(&oldest)?;
+    relay.release_flow(
+        (oldest.0, oldest.1),
+        session_id,
+        flow.token,
+        flow.generation,
+    );
+    Some((oldest.0, oldest.1))
+}
+
 /// Resolve a SOCKS5 header target to a dialable address. A domain is
 /// resolved for the sending peer and returned alongside the IP so the shared
 /// pipeline can use it as a routing hint for non-QUIC datagrams.
@@ -487,7 +515,7 @@ pub(super) async fn serve_udp_associate(
     // (client, destination) tuple. The pool owns the endpoint and retires
     // idle flows itself; the window only remembers enough to retire its own
     // flows when the association ends.
-    let mut flows: HashMap<(SocketAddr, SocketAddr, Option<String>), WindowFlow> = HashMap::new();
+    let mut flows: HashMap<WindowFlowKey, WindowFlow> = HashMap::new();
     let mut control_byte = [0u8; 1];
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -557,16 +585,30 @@ pub(super) async fn serve_udp_associate(
                         }
                     };
                 let key = (peer, target, header_domain.clone());
-                if !flows.contains_key(&key) && flows.len() >= MAX_FLOWS_PER_SESSION {
-                    tracing::debug!(%peer, "入站 UDP 会话 flow 数达上限，丢弃数据报");
-                    continue;
-                }
+                let needs_eviction =
+                    !flows.contains_key(&key) && flows.len() >= MAX_FLOWS_PER_SESSION;
+                // Take the slow-path permit first: when the slow path is full
+                // there is no point evicting a live window record for a
+                // datagram that is going to be dropped anyway.
                 let Some(permit) =
                     try_admit_udp_slow_path(&handle.stats, &handle.udp_concurrency_limit)
                 else {
                     tracing::debug!(%peer, "入站 UDP 慢路径许可满，丢弃数据报");
                     continue;
                 };
+                if needs_eviction {
+                    // The window is full: evict the record idle the longest
+                    // instead of dropping the new datagram. Only the window
+                    // record and its claim go; the pooled flow stays alive
+                    // until the pool's idle timeout, and a later datagram for
+                    // it rejoins through `Enqueued` without redialing.
+                    let evicted = evict_oldest_window_flow(&mut flows, relay, session_id);
+                    tracing::debug!(
+                        %peer,
+                        ?evicted,
+                        "入站 UDP 会话 flow 数达上限，淘汰最久未活动记录"
+                    );
+                }
                 match handle.udp_pool.reserve_payload_or_enqueue_at(
                     peer,
                     target,
@@ -1548,5 +1590,179 @@ mod tests {
         })
         .await;
         handle.udp_pool.remove(peer, target);
+    }
+
+    /// The window evicts the record that has been idle the longest: its
+    /// record and claim go, while newer records keep theirs.
+    #[test]
+    fn evict_oldest_window_flow_drops_oldest_record_and_claim() {
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let oldest: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let middle: SocketAddr = "203.0.113.11:443".parse().unwrap();
+        let newest: SocketAddr = "203.0.113.12:443".parse().unwrap();
+        let base = Instant::now();
+        let mut flows = HashMap::new();
+        for (index, target) in [oldest, middle, newest].into_iter().enumerate() {
+            let token = 100 + index as u32;
+            let generation = 1_000 + index as u64;
+            flows.insert(
+                (peer, target, None),
+                WindowFlow {
+                    token,
+                    generation,
+                    last_active: base + Duration::from_millis(index as u64 * 10),
+                },
+            );
+            relay.claim_flow((peer, target), 7, token, generation);
+        }
+        let evicted = evict_oldest_window_flow(&mut flows, &relay, 7);
+        assert_eq!(evicted, Some((peer, oldest)));
+        assert_eq!(flows.len(), 2);
+        assert!(!flows.contains_key(&(peer, oldest, None)));
+        assert!(flows.contains_key(&(peer, middle, None)));
+        assert!(flows.contains_key(&(peer, newest, None)));
+        assert!(
+            !relay.claims.lock().contains_key(&(peer, oldest)),
+            "evicted record's claim must be released"
+        );
+        assert!(relay.claims.lock().contains_key(&(peer, middle)));
+        assert!(relay.claims.lock().contains_key(&(peer, newest)));
+        assert!(relay.release_flow((peer, middle), 7, 101, 1_001));
+        assert!(relay.release_flow((peer, newest), 7, 102, 1_002));
+        assert_eq!(
+            evict_oldest_window_flow(&mut flows, &relay, 7),
+            Some((peer, middle))
+        );
+        assert_eq!(
+            evict_oldest_window_flow(&mut flows, &relay, 7),
+            Some((peer, newest))
+        );
+        assert_eq!(evict_oldest_window_flow(&mut flows, &relay, 7), None);
+    }
+
+    /// At the session cap a new target is still admitted: the window evicts
+    /// its oldest record (claim only) while the pooled flow stays alive, and
+    /// a later datagram for that flow rejoins it through `Enqueued` without
+    /// redialing.
+    #[tokio::test]
+    async fn socks5_window_at_cap_evicts_oldest_flow_but_keeps_pool_flow() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            MAX_FLOWS_PER_SESSION + 16,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target_at = |index: usize| -> SocketAddr {
+            SocketAddr::from(([203, 0, 113, 2], 10_000 + index as u16))
+        };
+        let harness = start_associate(&handle, &relay, peer).await;
+        let slow_permits = handle.udp_concurrency_limit.available_permits();
+        for index in 0..MAX_FLOWS_PER_SESSION {
+            let target = target_at(index);
+            harness
+                .sender
+                .send((
+                    peer,
+                    socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"fill"),
+                ))
+                .unwrap();
+            poll_until(Duration::from_secs(5), || {
+                sends.load(Ordering::Relaxed) == index + 1
+            })
+            .await;
+            // The slow-path permit is held until the initializer returns;
+            // wait for it before sending the next datagram.
+            poll_until(Duration::from_secs(5), || {
+                handle.udp_concurrency_limit.available_permits() == slow_permits
+            })
+            .await;
+        }
+        assert_eq!(dials.load(Ordering::Relaxed), MAX_FLOWS_PER_SESSION);
+        let oldest = target_at(0);
+        let oldest_identity = handle
+            .udp_pool
+            .endpoint_identity(peer, oldest)
+            .expect("oldest flow must be live in the pool");
+        let newest = target_at(MAX_FLOWS_PER_SESSION);
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(newest.ip()), newest.port(), b"overflow"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(5), || {
+            sends.load(Ordering::Relaxed) == MAX_FLOWS_PER_SESSION + 1
+        })
+        .await;
+        // (a) The 257th flow is admitted and dialed, not dropped.
+        assert!(
+            handle.udp_pool.contains(peer, newest),
+            "flow past the session cap must not be dropped"
+        );
+        assert_eq!(dials.load(Ordering::Relaxed), MAX_FLOWS_PER_SESSION + 1);
+        // (b) The oldest record's claim is released, but its pooled flow is
+        // still alive with the same identity.
+        assert!(
+            !relay.claims.lock().contains_key(&(peer, oldest)),
+            "evicted record's claim must be released"
+        );
+        assert!(relay.claims.lock().contains_key(&(peer, newest)));
+        assert_eq!(
+            handle.udp_pool.endpoint_identity(peer, oldest),
+            Some(oldest_identity),
+            "evicted flow must stay alive in the pool"
+        );
+        // (c) A later datagram for the evicted flow rejoins it without a new
+        // dial and re-claims it for this session.
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(oldest.ip()), oldest.port(), b"rejoin"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(5), || {
+            sends.load(Ordering::Relaxed) == MAX_FLOWS_PER_SESSION + 2
+        })
+        .await;
+        assert_eq!(
+            dials.load(Ordering::Relaxed),
+            MAX_FLOWS_PER_SESSION + 1,
+            "rejoined flow must not redial"
+        );
+        assert_eq!(
+            handle.udp_pool.endpoint_identity(peer, oldest),
+            Some(oldest_identity),
+            "rejoined flow must be the same live endpoint"
+        );
+        assert_eq!(
+            relay.claims.lock().get(&(peer, oldest)),
+            Some(&FlowClaim {
+                session: harness.session_id,
+                token: oldest_identity.0,
+                generation: oldest_identity.1,
+            }),
+            "rejoined flow must be re-claimed by this session"
+        );
+        end_associate(harness).await;
+        for index in 0..MAX_FLOWS_PER_SESSION + 1 {
+            let target = target_at(index);
+            poll_until(Duration::from_secs(5), || {
+                !handle.udp_pool.contains(peer, target)
+            })
+            .await;
+        }
+        for index in 0..MAX_FLOWS_PER_SESSION + 1 {
+            handle.udp_pool.remove(peer, target_at(index));
+        }
     }
 }
