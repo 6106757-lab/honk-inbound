@@ -1227,11 +1227,16 @@ async fn warmup_failure_records_unavailable_observation() {
     assert!(observation.latency.is_none());
 }
 
+/// One recorded dial: the target address and the domain override, if any.
+type DialRecord = (SocketAddr, Option<String>);
+/// Every dial a [`PinCapturingOutbound`] handled, in order.
+type CapturedDials = Arc<std::sync::Mutex<Vec<DialRecord>>>;
+
 /// Records every dial's target and domain override, refusing the V6 family
 /// when asked (an IPv4-only node), then serves the probe from a local
 /// listener standing in for the pinned address.
 struct PinCapturingOutbound {
-    dials: Arc<std::sync::Mutex<Vec<(SocketAddr, Option<String>)>>>,
+    dials: CapturedDials,
     serve: SocketAddr,
     refuse_v6: bool,
 }
