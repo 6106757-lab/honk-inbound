@@ -632,9 +632,9 @@ pub(super) async fn run_endpoint_driver(
     };
     #[cfg(feature = "native-api")]
     endpoint.finish_native_driver(&result);
-    if endpoint.is_source() && result.as_ref().err().is_some_and(is_reply_idle_timeout) {
-        endpoint.source_flow_idle_expired();
-    }
+    // A reply-idle timeout only retires this endpoint through the driver
+    // cleanup guard (`retire_if_same`); it never upgrades to an owner-wide
+    // or node-health failure. A quiet flow is not node evidence.
     // Capture the score before the error-triggered death callback can retire it.
     let outcome = score_driver_outcome(&endpoint, &result);
     if let Err(error) = &result
@@ -646,7 +646,7 @@ pub(super) async fn run_endpoint_driver(
             honk_outbound::proxy::PacketErrorClass::Congestion
                 | honk_outbound::proxy::PacketErrorClass::Rejected
         )
-        && !(is_reply_idle_timeout(error) && endpoint.has_reply())
+        && !is_reply_idle_timeout(error)
     {
         alive_set.report_unavailable_traffic(
             endpoint.node_id,
@@ -729,6 +729,12 @@ async fn send_source_followers(
                     }
                     Err(PacketSendFailure::Congestion(error)) => {
                         debug!("UDP endpoint packet dropped under send congestion: {}", error);
+                        // A congestion drop still proves the sender is active:
+                        // refresh the idle clock so sustained back-pressure
+                        // cannot retire a flow that keeps sending.
+                        reply_idle_timeout
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
                     }
                     Err(PacketSendFailure::Rejected(error))
                     | Err(PacketSendFailure::Transport(error)) => return Err(error),
@@ -872,6 +878,12 @@ async fn send_one(
             Ok(())
         }
         Err(failure) => {
+            if matches!(failure, PacketSendFailure::Congestion(_)) {
+                // Local back-pressure means this flow is still actively
+                // sending: refresh its idle/NAT clocks and the source owner
+                // receiver without counting a delivered datagram.
+                endpoint.note_send_activity();
+            }
             endpoint.native.dropped(
                 if first {
                     "first_send_failed"
