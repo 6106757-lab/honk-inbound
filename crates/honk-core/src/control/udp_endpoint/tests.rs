@@ -2041,7 +2041,7 @@ async fn socks5_reply_sink_wraps_reply_with_real_peer() {
         stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
     );
     driver.wait_ready().await.unwrap();
-    assert!(lease.commit_ready(endpoint));
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
@@ -2060,7 +2060,170 @@ async fn socks5_reply_sink_wraps_reply_with_real_peer() {
             .unwrap();
     assert_eq!(&buf[..n], expected.as_slice());
     assert_eq!(source, relay_addr);
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 5);
     driver.abort();
+    assert!(pool.shutdown().await.joined);
+}
+
+/// A SOCKS5 reply header encodes the real reply peer's own address family:
+/// an IPv6 reply reaches an IPv4 client wrapped with ATYP=0x04 and counts its
+/// bytes instead of terminating the driver with ReplyFamilyMismatch.
+#[tokio::test]
+async fn socks5_reply_sink_carries_ipv6_peer_to_ipv4_client() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = client_socket.local_addr().unwrap();
+    let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay_socket.local_addr().unwrap();
+    let peer: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+    let target = peer;
+    assert!(client.is_ipv4() && peer.is_ipv6());
+    let transport = Arc::new(
+        ScriptedPacketTransport::with_receive_actions(
+            peer,
+            [DriverSendAction::Ok],
+            [
+                DriverReceiveAction::Packet {
+                    data: b"reply".to_vec(),
+                    source: peer,
+                },
+                DriverReceiveAction::Pending,
+            ],
+        )
+        .allowing_full_cone_replies(),
+    );
+    let endpoint = Arc::new(UdpEndpoint::new_scored(
+        transport,
+        peer,
+        false,
+        TEST_NODE_ID,
+        honk_outbound::alive::IpVersion::V6,
+        None,
+    ));
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, target, b"request", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("socks5 IPv6 reply fixture must initialize"),
+    };
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        target,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        super::driver::DriverReplySocket::Socks5(Arc::clone(&relay_socket)),
+        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+
+    let mut expected = vec![0u8, 0, 0, 0x04];
+    expected.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ]);
+    expected.extend_from_slice(&53u16.to_be_bytes());
+    expected.extend_from_slice(b"reply");
+    let mut buf = [0u8; 64];
+    let (n, source) =
+        tokio::time::timeout(Duration::from_secs(1), client_socket.recv_from(&mut buf))
+            .await
+            .expect("SOCKS5 IPv6 reply timed out")
+            .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    assert!(endpoint.has_reply());
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 5);
+    driver.abort();
+    assert!(pool.shutdown().await.joined);
+}
+
+/// The raw transparent-proxy reply socket keeps its family guard: a reply
+/// from the other address family terminates the driver with
+/// ReplyFamilyMismatch and is never delivered or counted.
+#[tokio::test]
+async fn bounded_reply_sink_rejects_cross_family_reply() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = client_socket.local_addr().unwrap();
+    let peer: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+    let target = peer;
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        peer,
+        [DriverSendAction::Ok],
+        [
+            DriverReceiveAction::Packet {
+                data: b"cross-family".to_vec(),
+                source: peer,
+            },
+            DriverReceiveAction::Pending,
+        ],
+    ));
+    let endpoint = Arc::new(UdpEndpoint::new_scored(
+        transport,
+        peer,
+        false,
+        TEST_NODE_ID,
+        honk_outbound::alive::IpVersion::V6,
+        None,
+    ));
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(4);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, target, b"request", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("bounded family mismatch fixture must initialize"),
+    };
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let reply_socket = Arc::new(ReplySocket::untracked(Arc::new(
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    )));
+    let mut driver = pool.spawn_driver(
+        client,
+        target,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        super::driver::DriverReplySocket::Bounded(reply_socket),
+        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+
+    assert_eq!(
+        recv_and_ack(&pool, &mut removed_rx).await,
+        Some(EndpointRemoval {
+            client,
+            dst: target,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: None,
+            reason: RemovalReason::RawDnsEndpointRetired,
+        })
+    );
+    assert!(!endpoint.has_reply());
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), client_socket.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "cross-family reply must not reach a raw reply socket's client"
+    );
     assert!(pool.shutdown().await.joined);
 }
 

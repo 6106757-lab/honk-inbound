@@ -84,7 +84,8 @@ pub(super) async fn receive_loop(
         } else {
             source
         };
-        if source.is_ipv4() != client_addr.is_ipv4() {
+        if reply_socket.requires_client_family_match() && source.is_ipv4() != client_addr.is_ipv4()
+        {
             endpoint
                 .native
                 .dropped("reply_family_mismatch", Some("reply_family_mismatch"));

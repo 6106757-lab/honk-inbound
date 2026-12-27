@@ -177,7 +177,11 @@ pub(super) async fn deliver_source_reply(
     match pool.classify_source_reply(owner, peer) {
         SourceReplyTarget::Flow { endpoint, source } => {
             endpoint.native.reply_received();
-            if source.is_ipv4() != owner.scope.client.is_ipv4() {
+            if endpoint
+                .source_reply_socket()
+                .requires_client_family_match()
+                && source.is_ipv4() != owner.scope.client.is_ipv4()
+            {
                 // The tuple matched a live flow, so the carrier is still
                 // delivering: refresh activity even though this reply is
                 // dropped for its address family.
@@ -225,13 +229,17 @@ pub(super) async fn deliver_source_reply(
             SourceReplyDisposition::Delivered
         }
         SourceReplyTarget::Foreign(source) => {
-            if source.is_ipv4() != owner.scope.client.is_ipv4() {
-                return SourceReplyDisposition::Drop;
-            }
             // A SOCKS5 flow wraps a foreign reply through its relay socket
             // like any other reply; a raw flow keeps the foreign anyfrom
             // socket, whose source is the replying peer.
             let sink = owner.reply_sink();
+            if sink
+                .as_ref()
+                .is_none_or(DriverReplySocket::requires_client_family_match)
+                && source.is_ipv4() != owner.scope.client.is_ipv4()
+            {
+                return SourceReplyDisposition::Drop;
+            }
             let wrapped;
             let foreign_socket;
             let (socket, payload): (&UdpSocket, &[u8]) = match &sink {
