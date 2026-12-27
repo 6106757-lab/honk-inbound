@@ -236,6 +236,17 @@ impl From<Arc<UdpSocket>> for DriverReplySocket {
 }
 
 impl DriverReplySocket {
+    /// Whether a reply source of the other address family than the client
+    /// must be dropped before delivery. The raw anyfrom arms send the
+    /// payload unchanged through a socket bound to the dialed target, so the
+    /// client must share the source's family; the SOCKS5 arm writes a UDP
+    /// reply header whose ATYP encodes the real peer's own family
+    /// independently of the client socket, so IPv6 replies reach an IPv4
+    /// client (and vice versa) just as validly.
+    pub(super) fn requires_client_family_match(&self) -> bool {
+        !matches!(self, Self::Socks5(_))
+    }
+
     /// Folds the test-only untracked socket into the bounded arm so the
     /// receive paths only ever see production sinks.
     fn normalize(self) -> Self {

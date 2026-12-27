@@ -368,11 +368,25 @@ impl Fixture {
 
     async fn install(
         &self,
+        lease: UdpInitLease,
+        attachment: SourceAttachment,
+        client: SocketAddr,
+        target: SocketAddr,
+        original: SocketAddr,
+    ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
+        let reply_socket = Arc::new(self.pool.create_reply_socket(original).unwrap());
+        self.install_with_reply_socket(lease, attachment, client, target, original, reply_socket)
+            .await
+    }
+
+    async fn install_with_reply_socket(
+        &self,
         mut lease: UdpInitLease,
         attachment: SourceAttachment,
         client: SocketAddr,
         target: SocketAddr,
         original: SocketAddr,
+        reply_socket: impl Into<DriverReplySocket>,
     ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
         let reporter = self
             .score
@@ -394,7 +408,7 @@ impl Fixture {
             attachment,
             target,
             None,
-            Arc::new(self.pool.create_reply_socket(original).unwrap()),
+            reply_socket,
             self.stats
                 .outbound_tracker(&self.node.name, crate::stats::OutboundKind::Node),
             self.node.id,
@@ -1261,6 +1275,126 @@ async fn shared_source_dropped_live_reply_keeps_flow_alive() {
     );
     no_reply(&f.client).await;
     tokio::time::resume();
+    drop((endpoint, transport));
+    f.shutdown().await;
+}
+
+/// A SOCKS5 client receives replies on the ASSOCIATE relay socket with a
+/// SOCKS5 UDP reply header whose ATYP carries the real peer's own address
+/// family. An IPv6 target's reply to an IPv4 client is therefore deliverable
+/// and must count its bytes; the transparent-proxy family guard does not
+/// apply to this sink.
+#[tokio::test]
+async fn shared_source_socks5_delivers_ipv6_target_reply_to_ipv4_client() {
+    let f = Fixture::new(false, 8).await;
+    let client = f.client();
+    let target: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+    assert!(client.is_ipv4() && target.is_ipv6());
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let lease = f.reserve(client, target, b"to-v6");
+    let attachment = f.attach(client, target, None).await;
+    let (endpoint, mut driver) = f
+        .install_with_reply_socket(
+            lease,
+            attachment,
+            client,
+            target,
+            target,
+            DriverReplySocket::Socks5(Arc::clone(&relay)),
+        )
+        .await;
+    driver.wait_first_ack().await.unwrap();
+    let transport = f.transport();
+    let payload = b"v6-reply";
+    transport.reply(target, payload);
+
+    let mut expected = vec![0u8, 0, 0, 0x04];
+    expected.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ]);
+    expected.extend_from_slice(&53u16.to_be_bytes());
+    expected.extend_from_slice(payload);
+    let mut buf = [0u8; 64];
+    let (n, source) = tokio::time::timeout(TEST_TIMEOUT, f.client.recv_from(&mut buf))
+        .await
+        .expect("SOCKS5 IPv6 target reply timed out")
+        .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    assert!(endpoint.has_reply());
+    assert_eq!(
+        endpoint.download.load(Ordering::Relaxed),
+        payload.len() as u64
+    );
+
+    drop((endpoint, driver, transport, relay));
+    f.shutdown().await;
+}
+
+/// A foreign reply through the same SOCKS5 relay sink carries its own IPv6
+/// peer in the reply header even when the client is IPv4.
+#[tokio::test]
+async fn shared_source_socks5_delivers_ipv6_foreign_reply_to_ipv4_client() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let lease = f.reserve(client, target, b"to-v4");
+    let attachment = f.attach(client, target, None).await;
+    let (endpoint, mut driver) = f
+        .install_with_reply_socket(
+            lease,
+            attachment,
+            client,
+            target,
+            target,
+            DriverReplySocket::Socks5(Arc::clone(&relay)),
+        )
+        .await;
+    driver.wait_first_ack().await.unwrap();
+    let transport = f.transport();
+    let foreign: SocketAddr = "[2001:db8::99]:443".parse().unwrap();
+    let payload = b"foreign-v6";
+    transport.reply(foreign, payload);
+
+    let mut expected = vec![0u8, 0, 0, 0x04];
+    expected.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+    ]);
+    expected.extend_from_slice(&443u16.to_be_bytes());
+    expected.extend_from_slice(payload);
+    let mut buf = [0u8; 64];
+    let (n, source) = tokio::time::timeout(TEST_TIMEOUT, f.client.recv_from(&mut buf))
+        .await
+        .expect("SOCKS5 IPv6 foreign reply timed out")
+        .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    assert!(!endpoint.has_reply());
+
+    drop((endpoint, driver, transport, relay));
+    f.shutdown().await;
+}
+
+/// The transparent-proxy raw reply socket keeps the family guard: a reply
+/// whose peer family differs from the client's is still dropped and never
+/// counted as delivered.
+#[tokio::test]
+async fn shared_source_raw_reply_sink_still_drops_cross_family_reply() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    let mapped_peer = SocketAddr::new(
+        std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        target.port(),
+    );
+    assert!(mapped_peer.is_ipv6() && client.is_ipv4());
+    transport.reply(mapped_peer, b"cross-family");
+    no_reply(&f.client).await;
+    assert!(!endpoint.has_reply());
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
     drop((endpoint, transport));
     f.shutdown().await;
 }
