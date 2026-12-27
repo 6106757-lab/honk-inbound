@@ -191,11 +191,12 @@ async fn released_retirement_drops_the_outbound_registry() {
     let outbound = outbound();
     let (old, _) = pooled_runtime(1, Some(Arc::clone(&outbound)));
     let provider = DnsServiceProvider::new(old);
-    let outbound = Arc::downgrade(&outbound);
+    let outbound_weak = Arc::downgrade(&outbound);
+    drop(outbound);
 
     provider.publish(runtime(2, 0).0);
 
-    assert!(eventually(|| outbound.upgrade().is_none()).await);
+    assert!(eventually(|| outbound_weak.upgrade().is_none()).await);
     provider.shutdown().await;
 }
 

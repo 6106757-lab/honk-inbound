@@ -312,7 +312,10 @@ impl DnsServiceProvider {
                 Err(_) => Some(DnsPauseError::TaskFailed),
             };
             if let Some(error) = failure {
-                self.state.write().failure = Some(error);
+                let mut state = self.state.write();
+                if !matches!(state.failure, Some(DnsPauseError::TaskFailed)) {
+                    state.failure = Some(error);
+                }
             }
         }
         let mut state = self.state.write();
