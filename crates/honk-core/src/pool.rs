@@ -522,7 +522,9 @@ impl ConnectionPool {
 
     /// Drop ready entries tied to a proxy node identity in one generation,
     /// plus its bare preconnect when the current config supplies the address.
-    /// Called when the node flips alive→dead.
+    /// The pools are TCP-only, so this is called only when the node flips
+    /// alive→dead in the TCP probe domain; a UDP-domain death leaves the
+    /// TCP ready pool and bare preconnect untouched.
     pub(crate) fn purge_node(&self, node_addr: Option<&str>, generation: u64, node_id: Uuid) {
         let ready_prefix = format!("ready|{generation}|{node_id}|");
         let mut removed = Vec::new();

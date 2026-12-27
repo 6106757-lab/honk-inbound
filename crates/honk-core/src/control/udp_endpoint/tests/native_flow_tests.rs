@@ -59,7 +59,7 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
         if reason == "transport_error" {
             let callback_pool = Arc::clone(&pool);
             let death_called = Arc::clone(&death_called);
-            alive.set_death_callback(Some(Box::new(move |node, _| {
+            alive.set_death_callback(Some(Box::new(move |node, _, _| {
                 death_called.store(true, Ordering::Relaxed);
                 callback_pool.remove_by_node(node);
             })));
