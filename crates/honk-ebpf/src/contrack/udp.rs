@@ -4,7 +4,7 @@ use super::{
     ConntrackArgs, allocate_flow_incarnation, build_routing_meta, conntrack_output, occupancy_add,
 };
 use crate::{
-    event::{send_dae_event, send_flow_expired},
+    event::{send_dae_event, send_flow_created, send_flow_expired},
     maps::{
         BPF_STATS_MAP, CONN_STATE_MAP, CONNTRACK_ARGS_MAP, UDP_DECISION_SEQUENCE, tuple_retiring,
     },
@@ -16,8 +16,8 @@ use aya_ebpf_bindings::{
 use honk_ebpf_common::{
     NFQUEUE_TOKEN_MASK, RoutingMeta, UDP_DECISION_SEQUENCE_MASK,
     conn::{
-        BpfStatsKey, ConnState, FlowMapValue, OCCUPANCY_INSERTS, UDP_CONN_STATE_TIMEOUT_NS,
-        UdpDecisionState,
+        BpfStatsKey, ConnState, FlowMapValue, OCCUPANCY_INSERTS, UdpDecisionState,
+        is_udp_direct_cache,
     },
     redirect_need::TuplesKey,
 };
@@ -175,11 +175,60 @@ pub fn allocate_udp_decision_token(key: &TuplesKey) -> Option<u32> {
     if token == 0 { None } else { Some(token) }
 }
 
-/// Unpublished aborts are immediately eligible; other UDP entries retain the age backstop.
+/// Unpublished aborts are immediately eligible; cache entries use their short
+/// TTL, and owned or staged entries retain the 120 s age backstop.
 #[inline(always)]
 fn udp_conn_state_expired(state: &ConnState, now: u64) -> bool {
-    state.state == UdpDecisionState::Aborted as u8
-        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS
+    honk_ebpf_common::conn::udp_conn_state_expired(state, now)
+}
+
+/// Reset an expired pure direct-offload cache entry to a fresh Preparing claim
+/// in place.
+///
+/// A pure cache entry (`state=None`, offload bit set) has no userspace owner
+/// and no reply rewrite; the next forward packet can simply route again. The
+/// caller treats the return value like a successful `claim_udp_preparing` and
+/// publishes through the existing owner-checked path. Unrelated or live
+/// entries are left untouched (returns 0).
+///
+/// `#[inline(never)]`: keeps its staging locals out of the classifier frame
+/// (see `claim_udp_preparing`).
+#[inline(never)]
+pub fn recycle_expired_direct_cache(key: &TuplesKey, mac: &[u8; 6]) -> u64 {
+    if tuple_retiring(key) {
+        return 0;
+    }
+    // Allocate before taking the map lock: BPF spin locks cannot nest, and a
+    // skipped sequence value on the unrecyclable path is harmless.
+    let Some(incarnation) = allocate_flow_incarnation() else {
+        return 0;
+    };
+    let now_ns = unsafe { bpf_ktime_get_ns() };
+    let Some(ptr) = CONN_STATE_MAP.get_ptr_mut(key) else {
+        return 0;
+    };
+    unsafe { bpf_spin_lock(&mut (*ptr).lock) };
+    let state = unsafe { &mut (*ptr).value };
+    let recyclable = is_udp_direct_cache(state) && udp_conn_state_expired(state, now_ns);
+    if recyclable {
+        // The lock word stays untouched: only the published state is reset to
+        // an unpublished Preparing claim owned by the new incarnation.
+        populate_udp_conn_state(
+            state,
+            RoutingMeta { raw: 0 },
+            mac,
+            UdpDecisionState::Preparing,
+            0,
+            incarnation,
+        );
+    }
+    unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
+    if recyclable {
+        send_flow_created(key, incarnation);
+        incarnation
+    } else {
+        0
+    }
 }
 
 #[inline(always)]
@@ -221,15 +270,35 @@ pub fn lookup_udp_seen(key: &TuplesKey) -> Option<&'static mut ConnState> {
 }
 
 /// A live hit already decided expiry and renewal under one lock. A failed
-/// lookup may be a fence/expired hit, never permission to replace that owner.
+/// lookup may be a fence or an expired owned entry, never permission to
+/// replace that owner. An expired pure direct-offload cache entry is reported
+/// as a miss so the ingress can rebuild it in place instead of dropping until
+/// the retirement worker reaches it.
 #[inline(always)]
 pub(crate) fn lookup_udp_available(key: &TuplesKey) -> Result<Option<&'static mut ConnState>, ()> {
     match lookup_udp_seen(key) {
         Some(state) if state.state == UdpDecisionState::Preparing as u8 => Err(()),
         Some(state) => Ok(Some(state)),
-        None if tuple_retiring(key) || CONN_STATE_MAP.get_ptr(key).is_some() => Err(()),
+        None if tuple_retiring(key) => Err(()),
+        None if expired_direct_cache_reclaimable(key) => Ok(None),
+        None if CONN_STATE_MAP.get_ptr(key).is_some() => Err(()),
         None => Ok(None),
     }
+}
+
+/// Whether `key` still holds an expired pure direct-offload cache entry that
+/// the next forward packet may replace in place (checked under the entry lock).
+#[inline(always)]
+fn expired_direct_cache_reclaimable(key: &TuplesKey) -> bool {
+    let Some(ptr) = CONN_STATE_MAP.get_ptr_mut(key) else {
+        return false;
+    };
+    let now = unsafe { bpf_ktime_get_ns() };
+    unsafe { bpf_spin_lock(&mut (*ptr).lock) };
+    let state = unsafe { &(*ptr).value };
+    let reclaimable = is_udp_direct_cache(state) && udp_conn_state_expired(state, now);
+    unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
+    reclaimable
 }
 
 /// Queued decisions keep a userspace-owned clock until their final state is published.
@@ -293,9 +362,21 @@ fn __mark_udp_seen(
         return core::ptr::null_mut();
     };
     let mac = if args.has_mac() { args.mac } else { [0; 6] };
-    let Some(incarnation) = claim_udp_preparing(key, &mac) else {
-        return core::ptr::null_mut();
+    let incarnation = match claim_udp_preparing(key, &mac) {
+        Some(incarnation) => {
+            send_flow_created(key, incarnation);
+            incarnation
+        }
+        None if args.has_routing() => {
+            // A forward WAN UDP packet may replace an expired pure direct-offload
+            // cache entry in place; reverse-only observation keeps its old rule.
+            recycle_expired_direct_cache(key, &mac)
+        }
+        None => 0,
     };
+    if incarnation == 0 {
+        return core::ptr::null_mut();
+    }
     let has_rt = args.has_routing();
 
     unsafe { core::ptr::write_bytes(output, 0, 1) };
@@ -306,7 +387,6 @@ fn __mark_udp_seen(
     new_state.last_seen_ns = now;
     new_state.pid = args.pid;
     new_state.trace_id = args.trace_id;
-
     if has_rt {
         new_state.meta = build_routing_meta(args.outbound, args.mark, args.must, args.dscp);
         unsafe { new_state.meta.raw |= routing_meta_flags };

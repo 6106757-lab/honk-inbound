@@ -636,6 +636,7 @@ impl RealEbpfBackend {
             log_flush_handle: None,
             event_flush_handle: None,
             expiry_hints: None,
+            flow_created: None,
             retirement_grace_inner,
             retirement_owner: 0,
             retirement_failed: false,
