@@ -1594,8 +1594,8 @@ mod tests {
 
     /// The window evicts the record that has been idle the longest: its
     /// record and claim go, while newer records keep theirs.
-    #[test]
-    fn evict_oldest_window_flow_drops_oldest_record_and_claim() {
+    #[tokio::test]
+    async fn evict_oldest_window_flow_drops_oldest_record_and_claim() {
         let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
         let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
         let oldest: SocketAddr = "203.0.113.10:443".parse().unwrap();
