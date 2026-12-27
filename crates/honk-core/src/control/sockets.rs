@@ -102,6 +102,9 @@ fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> anyhow::Result<std::
 //
 // A dead client is reaped after IDLE + INTERVAL * RETRIES = 90 s of silence.
 // A live idle client answers the probes, so long connections are untouched.
+// A SOCKS5 UDP association's control connection is the one exception: it is
+// idle by protocol, so its keepalive is cleared at the UDP ASSOCIATE handshake
+// and the association lives on its UDP traffic instead (clear_client_keepalive).
 const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -153,6 +156,26 @@ pub(in crate::control) fn arm_client_liveness(stream: &TcpStream) {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(in crate::control) fn arm_client_liveness(_stream: &TcpStream) {}
+
+/// Switch the client liveness policy off on one socket.
+///
+/// The policy above suits a socket that carries data: any traffic refreshes
+/// the kernel's idle timer. A SOCKS5 UDP association's control connection
+/// carries none by design (RFC 1928: data on the control channel is ignored
+/// and only EOF ends the association), so a client that is perfectly alive and
+/// whose traffic all runs over UDP would be reaped after IDLE + INTERVAL *
+/// RETRIES of keepalive silence, taking the whole association and its live
+/// flows with it. Once the handshake identifies a UDP association, its own UDP
+/// traffic is the liveness evidence, so the socket's keepalive is cleared
+/// here. What still ends a vanished client: EOF/RST on the control channel
+/// terminates at once, the pool retires that client's flows on their own idle
+/// timeout, and the association's hard ceiling closes the window.
+pub(in crate::control) fn clear_client_keepalive(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    if let Err(error) = sock.set_keepalive(false) {
+        debug!(%error, "client keepalive disable failed");
+    }
+}
 
 /// Clear the inherited bypass mark on an accepted transparent socket.
 pub(super) fn set_so_mark_zero(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
