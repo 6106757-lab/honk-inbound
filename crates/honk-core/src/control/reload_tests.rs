@@ -4412,10 +4412,23 @@ async fn udp_node_death_keeps_tcp_ready_pool_and_tcp_death_purges_it() {
     // callback.
     cp.alive_set().remove_node(node.id);
 
-    for _ in 0..3 {
+    // Five traffic failures stay below the traffic-death threshold (six).
+    for _ in 1..=5 {
         cp.alive_set()
             .report_unavailable_traffic(node.id, ProbeDomain::DataUdp, IpVersion::V4);
     }
+    assert!(
+        cp.alive_set()
+            .is_alive_for(node.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "the UDP domain survives five traffic failures"
+    );
+    cp.alive_set()
+        .report_unavailable_traffic(node.id, ProbeDomain::DataUdp, IpVersion::V4);
+    assert!(
+        !cp.alive_set()
+            .is_alive_for(node.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "the sixth traffic failure marks the UDP domain dead"
+    );
     cp.connection_pool.check_invariants();
     assert_eq!(
         cp.connection_pool.ready_metrics().entries,
@@ -4555,6 +4568,17 @@ fn register_node_death_flow(
     node_name: &str,
     network: &str,
 ) -> NodeDeathFlow {
+    register_node_death_flow_to(tracker, node_name, network, "192.0.2.7:3478")
+}
+
+/// Like [`register_node_death_flow`], with an explicit destination so a test
+/// can place rows in different address families.
+fn register_node_death_flow_to(
+    tracker: &crate::connection_tracker::ConnectionTracker,
+    node_name: &str,
+    network: &str,
+    destination: &str,
+) -> NodeDeathFlow {
     let signal = crate::connection_tracker::CloseSignal::new();
     let cancel = Arc::new(tokio::sync::Notify::new());
     let id = tracker.register_owned(
@@ -4562,7 +4586,7 @@ fn register_node_death_flow(
             id: uuid::Uuid::new_v4().to_string(),
             source: "172.20.1.20:41000".into(),
             src_mac: None,
-            destination: "192.0.2.7:3478".into(),
+            destination: destination.into(),
             proxy: node_name.to_string(),
             #[cfg(feature = "native-api")]
             routed_outbound: Some(node_name.to_string()),
@@ -4609,9 +4633,26 @@ fn initializing_node_udp_lease(
     cp: &ControlPlane,
     node_id: uuid::Uuid,
 ) -> super::udp_endpoint::UdpInitLease {
+    initializing_node_udp_lease_for(
+        cp,
+        node_id,
+        "172.20.1.20:41000",
+        "192.0.2.7:3478",
+        IpVersion::V4,
+    )
+}
+
+/// The same fixture under a chosen destination and bound health family.
+fn initializing_node_udp_lease_for(
+    cp: &ControlPlane,
+    node_id: uuid::Uuid,
+    client: &str,
+    dst: &str,
+    family: IpVersion,
+) -> super::udp_endpoint::UdpInitLease {
     let stats = Arc::new(StatsManager::new());
-    let client = "172.20.1.20:41000".parse().unwrap();
-    let dst = "192.0.2.7:3478".parse().unwrap();
+    let client = client.parse().unwrap();
+    let dst = dst.parse().unwrap();
     let permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .unwrap();
@@ -4622,7 +4663,7 @@ fn initializing_node_udp_lease(
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("UDP endpoint fixture must initialize"),
     };
-    assert!(lease.bind_selected_node(node_id));
+    assert!(lease.bind_selected_node_family(node_id, family));
     lease
 }
 
@@ -4674,7 +4715,7 @@ async fn tcp_node_death_keeps_udp_flow_and_endpoint() {
     );
 
     // Only the UDP domain's death retires UDP work on the node.
-    for _ in 0..3 {
+    for _ in 0..6 {
         cp.alive_set()
             .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     }
@@ -4716,7 +4757,7 @@ async fn udp_node_death_keeps_tcp_flow_and_closes_udp_flow_and_endpoint() {
     let udp_signal_check = Arc::clone(&udp_signal);
     let udp_relay = spawn_close_ack(udp_cancel, udp_signal);
 
-    for _ in 0..3 {
+    for _ in 0..6 {
         cp.alive_set()
             .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     }
@@ -4753,6 +4794,107 @@ async fn udp_node_death_keeps_tcp_flow_and_closes_udp_flow_and_endpoint() {
     drop(lease);
     tracker.remove(&tcp_id);
     tracker.remove(&udp_id);
+}
+
+/// UDP liveness is split by address family as well as domain: a
+/// (DataUdp, V6) death retires only V6 mappings and V6-destination rows,
+/// leaving the node's live V4 UDP flow (e.g. a Telegram call) and its
+/// endpoint untouched. The V4 death then retires the V4 work alone, and
+/// neither family's UDP death touches TCP rows.
+#[tokio::test]
+async fn udp_v6_node_death_keeps_v4_udp_endpoint_and_flow() {
+    let (cp, config, _generation, _key, _peer) = ready_pool_reload_fixture().await;
+    let node_id = config.nodes[0].id;
+    cp.alive_set().remove_node(node_id);
+    let node_name = node_id.to_string();
+
+    let tracker = cp.connection_tracker.clone();
+    let (tcp_id, tcp_cancel, tcp_signal) = register_node_death_flow(&tracker, &node_name, "tcp");
+    let (udp_v4_id, v4_cancel, v4_signal) =
+        register_node_death_flow_to(&tracker, &node_name, "udp", "91.108.13.57:1400");
+    let (udp_v6_id, v6_cancel, v6_signal) =
+        register_node_death_flow_to(&tracker, &node_name, "udp", "[2001:67c:4e8:f004::9]:1400");
+    let v4_lease = initializing_node_udp_lease_for(
+        &cp,
+        node_id,
+        "172.20.1.20:41000",
+        "91.108.13.57:1400",
+        IpVersion::V4,
+    );
+    let v6_lease = initializing_node_udp_lease_for(
+        &cp,
+        node_id,
+        "172.20.1.20:41001",
+        "[2001:67c:4e8:f004::9]:1400",
+        IpVersion::V6,
+    );
+
+    let tcp_signal_check = Arc::clone(&tcp_signal);
+    let _tcp_relay = spawn_close_ack(tcp_cancel, tcp_signal);
+    let v4_signal_check = Arc::clone(&v4_signal);
+    let v4_relay = spawn_close_ack(Arc::clone(&v4_cancel), v4_signal);
+    let v6_signal_check = Arc::clone(&v6_signal);
+    let v6_relay = spawn_close_ack(v6_cancel, v6_signal);
+
+    // Five failures stay alive; the sixth flips only (DataUdp, V6).
+    for _ in 0..5 {
+        cp.alive_set()
+            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V6);
+    }
+    assert!(
+        cp.alive_set()
+            .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V6)
+    );
+    assert!(v4_lease.still_initializing() && v6_lease.still_initializing());
+    cp.alive_set()
+        .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V6);
+
+    assert!(
+        !v6_lease.still_initializing(),
+        "V6 UDP death must retire the V6 UDP endpoint"
+    );
+    assert!(
+        v4_lease.still_initializing(),
+        "V6 UDP death must not retire the live V4 UDP endpoint"
+    );
+    tokio::time::timeout(Duration::from_secs(5), v6_relay)
+        .await
+        .expect("V6 UDP death must close the V6 UDP row promptly")
+        .unwrap();
+    assert!(v6_signal_check.is_terminal());
+    assert!(
+        !v4_signal_check.is_terminal(),
+        "V6 UDP death must not close the V4 UDP flow"
+    );
+    assert!(
+        !tcp_signal_check.is_terminal(),
+        "V6 UDP death must not close the node's TCP flow"
+    );
+
+    // The V4 death retires the V4 work alone.
+    for _ in 0..6 {
+        cp.alive_set()
+            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    assert!(
+        !v4_lease.still_initializing(),
+        "V4 UDP death must retire the V4 UDP endpoint"
+    );
+    tokio::time::timeout(Duration::from_secs(5), v4_relay)
+        .await
+        .expect("V4 UDP death must close the V4 UDP row promptly")
+        .unwrap();
+    assert!(v4_signal_check.is_terminal());
+    assert!(
+        !tcp_signal_check.is_terminal(),
+        "UDP deaths must not close the node's TCP flow"
+    );
+
+    drop(v4_lease);
+    drop(v6_lease);
+    tracker.remove(&tcp_id);
+    tracker.remove(&udp_v4_id);
+    tracker.remove(&udp_v6_id);
 }
 
 #[tokio::test]
