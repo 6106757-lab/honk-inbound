@@ -113,12 +113,45 @@ impl UdpEndpointPool {
             }
         }
     }
+
+    /// A foreign reply that missed admission is still activity for a live
+    /// owner when neither the peer nor its tuple is fenced, dead, or claimed
+    /// by another flow: the carrier delivered a datagram for this scope.
+    /// Fenced peers, retiring owners, and misdirected tuples stay silent.
+    fn foreign_reply_refreshes_owner(&self, owner: &SourceOwner, peer: SocketAddr) -> bool {
+        if !owner.is_ready()
+            || !matches!(owner.scope.reply, ReplyProjection::ActualPeer)
+            || self
+                .sources
+                .get(&owner.scope)
+                .is_none_or(|entry| entry.id != owner.id)
+        {
+            return false;
+        }
+        let normalized = normalize_socket_addr(peer);
+        {
+            let state = owner.state.lock();
+            if state.retirement.is_some() || state.retired_reply_peers.contains(&normalized) {
+                return false;
+            }
+        }
+        match self
+            .endpoints
+            .get(&EndpointKey::new(owner.scope.client, peer))
+        {
+            None => true,
+            Some(entry) => matches!(entry.value(), EndpointEntry::Initializing(_)),
+        }
+    }
 }
 
 pub(super) enum SourceReplyDisposition {
     Delivered,
     Observed,
     Drop,
+    /// The reply matched a live owner (and endpoint) but could not be
+    /// delivered; it still counts as activity for the idle clocks.
+    DroppedLive,
 }
 
 /// Sends one reply within `TRANSPORT_SEND_TIMEOUT`. An immediately writable
@@ -145,10 +178,14 @@ pub(super) async fn deliver_source_reply(
         SourceReplyTarget::Flow { endpoint, source } => {
             endpoint.native.reply_received();
             if source.is_ipv4() != owner.scope.client.is_ipv4() {
+                // The tuple matched a live flow, so the carrier is still
+                // delivering: refresh activity even though this reply is
+                // dropped for its address family.
+                endpoint.note_reply_activity();
                 endpoint
                     .native
                     .dropped("reply_family_mismatch", Some("reply_family_mismatch"));
-                return SourceReplyDisposition::Drop;
+                return SourceReplyDisposition::DroppedLive;
             }
             #[cfg(test)]
             {
@@ -214,6 +251,10 @@ pub(super) async fn deliver_source_reply(
                 }
             };
             let Some(_reply) = pool.admit_foreign_source_reply(owner, source) else {
+                if pool.foreign_reply_refreshes_owner(owner, source) {
+                    pool.note_owner_reply_activity(owner);
+                    return SourceReplyDisposition::DroppedLive;
+                }
                 return SourceReplyDisposition::Drop;
             };
             #[cfg(test)]

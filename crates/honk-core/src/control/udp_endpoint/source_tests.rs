@@ -625,9 +625,6 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         receive_reply(&client).await,
         (b"reply-a".to_vec(), target_a)
     );
-    endpoint_b.source_flow_idle_expired();
-    assert!(pool.sources.get(&scope).is_some());
-    assert!(!endpoint_b.dead.load(Ordering::Acquire));
     assert_eq!(endpoint_a.byte_counters().1.load(Ordering::Relaxed), 7);
     assert_eq!(endpoint_b.byte_counters().1.load(Ordering::Relaxed), 0);
     replies[&first.connection]

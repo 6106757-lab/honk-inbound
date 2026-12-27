@@ -274,6 +274,7 @@ struct ScriptedPacketTransport {
     send_progress: tokio::sync::Notify,
     allows_full_cone_replies: bool,
     quic_path_stalled: AtomicBool,
+    congested: AtomicBool,
 }
 
 impl ScriptedPacketTransport {
@@ -287,6 +288,7 @@ impl ScriptedPacketTransport {
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
             quic_path_stalled: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
         }
     }
 
@@ -304,7 +306,12 @@ impl ScriptedPacketTransport {
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
             quic_path_stalled: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
         }
+    }
+
+    fn set_congestion(&self, congested: bool) {
+        self.congested.store(congested, Ordering::Release);
     }
 
     fn allowing_full_cone_replies(mut self) -> Self {
@@ -348,6 +355,12 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
     async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
         self.sent.lock().push(data.to_vec());
         self.send_progress.notify_waiters();
+        if self.congested.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "scripted UDP send congestion",
+            ));
+        }
         let action = self
             .actions
             .lock()
@@ -2656,6 +2669,15 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
+    // Two failures already sit on the node; a reply-idle expiry must not
+    // supply the third one and mark DataUdp dead.
+    for _ in 0..2 {
+        alive.report_unavailable_traffic(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
     tokio::task::yield_now().await;
     tokio::time::advance(REPLY_IDLE_TIMEOUT).await;
     assert_eq!(
@@ -2675,8 +2697,19 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
     );
-    assert_eq!(history.len(), 1);
-    assert!(!history[0].success);
+    assert_eq!(
+        history.len(),
+        2,
+        "a reply-idle timeout must not report the node unavailable"
+    );
+    assert!(
+        alive.is_alive_for(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
+        "a pure idle timeout must not mark the node dead in DataUdp"
+    );
     assert_eq!(
         pool.global_payload_bytes.available_permits(),
         GLOBAL_PAYLOAD_CAPACITY
@@ -2691,6 +2724,7 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
 async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
     // A flow that never receives a reply is a one-shot probe: it must retire
     // at NO_REPLY_TIMEOUT instead of lying for the full REPLY_IDLE_TIMEOUT.
+    // Its expiry is still local: it must not charge the node's DataUdp health.
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -2725,6 +2759,13 @@ async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
+    for _ in 0..2 {
+        alive.report_unavailable_traffic(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
     tokio::task::yield_now().await;
     tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
@@ -2740,6 +2781,25 @@ async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
         }
     );
     assert!(pool.is_empty());
+    assert!(
+        alive.is_alive_for(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
+        "the 6s no-reply timeout must not mark the node dead in DataUdp"
+    );
+    assert_eq!(
+        alive
+            .get_probe_history(
+                TEST_NODE_ID,
+                honk_outbound::alive::ProbeDomain::DataUdp,
+                honk_outbound::alive::IpVersion::V4,
+            )
+            .len(),
+        2,
+        "the no-reply timeout must not report the node unavailable"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2923,6 +2983,133 @@ async fn udp_endpoint_sending_flow_without_reply_survives_short_timeout() {
         }
     );
     assert!(pool.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_endpoint_congested_sends_refresh_reply_idle_timeout() {
+    // Sustained send congestion still means the flow is actively sending:
+    // every congestion drop must renew the reply-idle deadline, and it must
+    // never be treated as node health evidence.
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let client = make_addr("10.0.0.1", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    let relay = make_addr("192.168.1.1", 1080);
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("congestion fixture must initialize"),
+    };
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        relay,
+        [DriverSendAction::Ok],
+        [DriverReceiveAction::Pending],
+    ));
+    let endpoint = driver_test_endpoint(Arc::clone(&transport), relay);
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        test_reply_socket().await,
+        Arc::clone(&alive),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+    for _ in 0..2 {
+        alive.report_unavailable_traffic(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
+    let enqueue = |payload: &'static [u8]| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        assert!(matches!(
+            pool.reserve_or_enqueue(client, dst, payload, permit, &stats),
+            EndpointReservation::Enqueued
+        ));
+    };
+    // A second datagram moves the flow to the 120s deadline.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    enqueue(b"second");
+    transport.wait_for_send_count(2).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while endpoint.upload.load(Ordering::Relaxed) < 11 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second send must finish");
+    transport.set_congestion(true);
+    let mut epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+    for expected in 3..=6 {
+        // Each congestion drop lands before the 120s deadline expires.
+        tokio::time::advance(Duration::from_secs(90)).await;
+        enqueue(b"congested");
+        transport.wait_for_send_count(expected).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while endpoint.reply_epoch.load(Ordering::Acquire) == epoch {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a congestion drop must refresh endpoint activity");
+        epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+        // Let the receive loop observe the activity epoch and reset its
+        // deadline before the next clock jump.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !endpoint.dead.load(Ordering::Acquire) && pool.contains(client, dst),
+            "congested sends must keep the flow alive"
+        );
+    }
+    // 360s of sustained congestion: still alive and still healthy locally.
+    assert!(alive.is_alive_for(
+        TEST_NODE_ID,
+        honk_outbound::alive::ProbeDomain::DataUdp,
+        honk_outbound::alive::IpVersion::V4,
+    ));
+    assert_eq!(
+        alive
+            .get_probe_history(
+                TEST_NODE_ID,
+                honk_outbound::alive::ProbeDomain::DataUdp,
+                honk_outbound::alive::IpVersion::V4,
+            )
+            .len(),
+        2
+    );
+    // Once sending stops for a full window, the flow retires as usual.
+    tokio::time::advance(REPLY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap().client,
+        client
+    );
+    assert!(endpoint.dead.load(Ordering::Acquire));
+    assert!(pool.is_empty());
+    assert!(alive.is_alive_for(
+        TEST_NODE_ID,
+        honk_outbound::alive::ProbeDomain::DataUdp,
+        honk_outbound::alive::IpVersion::V4,
+    ));
 }
 
 #[tokio::test]
