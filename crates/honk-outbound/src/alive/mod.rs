@@ -304,11 +304,11 @@ type EbpfAliveCallback = dyn Fn(Uuid, u8, u32, u32, bool) + Send + Sync;
 
 /// Callback fired when a node's (domain, ip-version) state flips
 /// alive→dead on the probe path (same trigger as the eBPF connectivity
-/// push). Carries the NodeId plus the registered display name for logs.
-/// honk-core purges pooled connections and UDP endpoints bound to the
-/// node from it. Fires once per domain/ip-version flip — handlers
-/// must be idempotent.
-type DeathCallback = dyn Fn(Uuid, &str) + Send + Sync;
+/// push). Carries the NodeId, the registered display name for logs, and
+/// the domain that died: TCP and UDP liveness are tracked separately, so
+/// honk-core only purges what belongs to that domain. Fires once per
+/// domain/ip-version flip — handlers must be idempotent.
+type DeathCallback = dyn Fn(Uuid, &str, ProbeDomain) + Send + Sync;
 
 /// Resolves custom-check members with concrete leaf IDs and optional captured
 /// native group/member identities; display tags are not node lookup keys.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::group::SelectionNetwork;
 
 impl ControlPlane {
     pub fn new(
@@ -377,22 +378,35 @@ impl ControlPlane {
         let config_for_purge = self.config.clone();
         let runtime_registry = self.runtime_registry.clone();
         self.alive_set.set_death_callback(Some(Box::new(
-            move |node_id: uuid::Uuid, name: &str| {
-                udp_pool.remove_by_node(node_id);
-                let generation = runtime_registry.read().generation();
-                let node_addr = config_for_purge.try_read().ok().and_then(|c| {
-                    c.nodes
-                        .iter()
-                        .find(|n| n.id == node_id)
-                        .map(|n| format!("{}:{}", n.host(), n.port))
-                });
-                pool.purge_node(node_addr.as_deref(), generation, node_id);
-                // In-flight flows on the dead node must end now, not when
+            move |node_id: uuid::Uuid, name: &str, domain: ProbeDomain| {
+                // Group selection tracks TCP and UDP liveness independently
+                // (`SelectionNetwork::from_probe_domain` owns the mapping), so
+                // only the dead domain's work is retired: the UDP dimension
+                // owns the pooled UDP endpoints and UDP-riding rows; the TCP
+                // dimension owns the TCP ready pool, bare preconnect and
+                // remaining (TCP-riding) rows.
+                let network = SelectionNetwork::from_probe_domain(domain);
+                match network {
+                    SelectionNetwork::Udp => {
+                        udp_pool.remove_by_node(node_id);
+                    }
+                    SelectionNetwork::Tcp => {
+                        let generation = runtime_registry.read().generation();
+                        let node_addr = config_for_purge.try_read().ok().and_then(|c| {
+                            c.nodes
+                                .iter()
+                                .find(|n| n.id == node_id)
+                                .map(|n| format!("{}:{}", n.host(), n.port))
+                        });
+                        pool.purge_node(node_addr.as_deref(), generation, node_id);
+                    }
+                }
+                // In-flight flows on the dead domain must end now, not when
                 // the kernel gives up on them: close every tracked
-                // connection riding the node so the client re-dials through
-                // a live one. The transport owner, not this synchronous
-                // callback, owns completion.
-                for selected in tracker.snapshot_node(name) {
+                // connection on the node whose liveness dimension died so
+                // the client re-dials through a live one. The transport
+                // owner, not this synchronous callback, owns completion.
+                for selected in tracker.snapshot_node(name, Some(network)) {
                     drop(tracker.start_close(selected));
                 }
             },
