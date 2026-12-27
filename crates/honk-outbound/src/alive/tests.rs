@@ -2262,7 +2262,8 @@ async fn test_probe_node_udp_timeout_counts_as_failure() {
 #[tokio::test]
 async fn udp_v4_probe_success_does_not_mark_v6_alive() {
     let set = AliveDialerSet::new();
-    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    // Unregistered → outside the grace period, so the V6 probe failures
+    // below count immediately.
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         for _ in 0..3 {
             set.mark_dead_for(id(1), domain, IpVersion::V6);
@@ -2329,7 +2330,8 @@ async fn udp_probe_families_are_reported_per_signal() {
 #[tokio::test]
 async fn udp_v6_probe_success_marks_only_v6_alive() {
     let set = AliveDialerSet::new();
-    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    // Unregistered → outside the grace period, so the V4 probe failures
+    // below count immediately.
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         for _ in 0..3 {
             set.mark_dead_for(id(1), domain, IpVersion::V4);
@@ -3207,22 +3209,16 @@ async fn native_udp_observations_precede_family_attributed_health() {
                 && sample.latency == Some(Duration::from_millis(4)))
     );
     // Each signal marks only the family it actually probed: the DNS exchange
-    // ran over V4 (both UDP domains on V4), the data path over V6 (DataUdp
-    // V6 only). DnsUdp V6 was never probed and gains nothing.
+    // ran over V4, so both UDP domains are updated on V4. The data-path
+    // handshake ran over V6 but only contributes when the DNS signal did
+    // not succeed, so V6 receives nothing here.
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         assert_eq!(
             set.get_last_latency(node, domain, IpVersion::V4),
             Some(Duration::from_millis(30))
         );
+        assert_eq!(set.get_last_latency(node, domain, IpVersion::V6), None);
     }
-    assert_eq!(
-        set.get_last_latency(node, ProbeDomain::DataUdp, IpVersion::V6),
-        Some(Duration::from_millis(40))
-    );
-    assert_eq!(
-        set.get_last_latency(node, ProbeDomain::DnsUdp, IpVersion::V6),
-        None
-    );
     assert_eq!(set.health_observations(node), observations);
 }
 
