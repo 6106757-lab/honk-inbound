@@ -922,6 +922,17 @@ mod tests {
         let connect = tokio::spawn(async move { TcpStream::connect(local).await.unwrap() });
         let (mut server_stream, _) = listener.accept().await.unwrap();
         let control_client = connect.await.unwrap();
+        // Record the highest session id already present for this peer before
+        // spawning, so the poll below waits for the session this call starts
+        // instead of picking up an earlier entry that has not been replaced yet.
+        let prev_max_id = relay
+            .sessions
+            .lock()
+            .await
+            .get(&peer.ip())
+            .map_or(0, |list| {
+                list.iter().map(|entry| entry.id).max().unwrap_or(0)
+            });
         let serve_handle = handle.clone();
         let serve_relay = Arc::clone(relay);
         let serve_task = tokio::spawn(async move {
@@ -936,7 +947,8 @@ mod tests {
             .await
         });
         // The session registers its channel before reading datagrams; the
-        // newest entry for the client IP is the session just started.
+        // entry with an id above the pre-spawn maximum is the session just
+        // started.
         let (session_id, sender) = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let Some(entry) = relay
@@ -944,7 +956,7 @@ mod tests {
                     .lock()
                     .await
                     .get(&peer.ip())
-                    .and_then(|list| list.last())
+                    .and_then(|list| list.iter().rev().find(|entry| entry.id > prev_max_id))
                 {
                     return (entry.id, entry.sender.clone());
                 }
