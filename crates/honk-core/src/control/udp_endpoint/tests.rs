@@ -2829,6 +2829,102 @@ async fn udp_endpoint_replied_flow_survives_short_timeout() {
     assert!(pool.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn udp_endpoint_sending_flow_without_reply_survives_short_timeout() {
+    // A flow that keeps sending while nothing comes back is not a one-shot
+    // probe: sending is liveness evidence, so the second datagram escalates
+    // the idle bound to REPLY_IDLE_TIMEOUT and every further send renews it.
+    // A unidirectional media flow (LiveKit splits up/down onto separate
+    // 5-tuples) must never be retired NO_REPLY_TIMEOUT after its traffic started.
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let client = make_addr("10.0.0.1", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    let relay = make_addr("192.168.1.1", 1080);
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("idle fixture must initialize"),
+    };
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        relay,
+        [DriverSendAction::Ok],
+        [DriverReceiveAction::Pending],
+    ));
+    let endpoint = driver_test_endpoint(Arc::clone(&transport), relay);
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        test_reply_socket().await,
+        Arc::clone(&alive),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+    let enqueue = |payload: &'static [u8]| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        assert!(matches!(
+            pool.reserve_or_enqueue(client, dst, payload, permit, &stats),
+            EndpointReservation::Enqueued
+        ));
+    };
+    // One datagram went out at t=0; NO_REPLY_TIMEOUT would fire at 6s.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    enqueue(b"second");
+    transport.wait_for_send_count(2).await;
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        matches!(
+            removed_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "a flow that sent a second datagram must not hit NO_REPLY_TIMEOUT"
+    );
+    // Keep sending across more than REPLY_IDLE_TIMEOUT in total.
+    for expected in 3..=5 {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        enqueue(b"steady");
+        transport.wait_for_send_count(expected).await;
+    }
+    tokio::task::yield_now().await;
+    assert!(
+        pool.contains(client, dst),
+        "continuous sends must keep the flow alive"
+    );
+    assert!(matches!(
+        removed_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    // Sending stops: retires one REPLY_IDLE_TIMEOUT after the last send.
+    tokio::time::advance(REPLY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
+        EndpointRemoval {
+            client,
+            dst,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: None,
+            reason: RemovalReason::RawDnsEndpointRetired,
+        }
+    );
+    assert!(pool.is_empty());
+}
+
 #[tokio::test]
 async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
     let pool = Arc::new(UdpEndpointPool::new());

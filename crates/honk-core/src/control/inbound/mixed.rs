@@ -213,7 +213,7 @@ async fn serve_socks(
     };
     let (target, port, user) = match request {
         SocksRequest::Connect { target, port, user } => (target, port, user),
-        SocksRequest::UdpAssociate { user, .. } => {
+        SocksRequest::UdpAssociate { user, hint } => {
             param.user = user;
             let Some(relay) = relay else {
                 tracing::debug!("listener has no UDP relay; rejecting UDP ASSOCIATE");
@@ -237,6 +237,7 @@ async fn serve_socks(
             return udp::serve_udp_associate(
                 rb.stream_mut(),
                 param.client_addr,
+                hint,
                 handle,
                 relay,
                 deadline,

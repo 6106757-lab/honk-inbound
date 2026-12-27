@@ -699,12 +699,8 @@ async fn send_source_followers(
     outbound_tracker: OutboundTracker,
     mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> io::Result<()> {
-    let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
-    let reply_idle_timeout = tokio::time::sleep(if endpoint.has_reply() {
-        REPLY_IDLE_TIMEOUT
-    } else {
-        NO_REPLY_TIMEOUT
-    });
+    let mut activity_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+    let reply_idle_timeout = tokio::time::sleep(endpoint.idle_timeout());
     tokio::pin!(reply_idle_timeout);
     loop {
         tokio::select! {
@@ -723,7 +719,14 @@ async fn send_source_followers(
                     packet,
                     false,
                 ).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // Sending is liveness evidence: a unidirectional flow
+                        // (nothing ever comes back) must not idle out while
+                        // datagrams keep leaving.
+                        reply_idle_timeout
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
+                    }
                     Err(PacketSendFailure::Congestion(error)) => {
                         debug!("UDP endpoint packet dropped under send congestion: {}", error);
                     }
@@ -731,8 +734,8 @@ async fn send_source_followers(
                     | Err(PacketSendFailure::Transport(error)) => return Err(error),
                 }
             }
-            changed = endpoint.wait_for_reply_after(reply_epoch) => {
-                reply_epoch = changed;
+            changed = endpoint.wait_for_activity_after(activity_epoch) => {
+                activity_epoch = changed;
                 reply_idle_timeout
                     .as_mut()
                     .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
@@ -856,6 +859,7 @@ async fn send_one(
     match result {
         Ok(started_at) => {
             endpoint.refresh();
+            endpoint.note_send();
             endpoint.tracker_upload(packet.data.len() as u64);
             if let Some(reporter) = &endpoint.score_reporter {
                 if let Some(started_at) = started_at {
