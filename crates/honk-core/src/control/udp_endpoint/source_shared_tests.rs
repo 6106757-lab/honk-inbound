@@ -353,7 +353,7 @@ impl Fixture {
         else {
             panic!("expected vacant endpoint");
         };
-        assert!(lease.bind_selected_node(self.node.id));
+        assert!(lease.bind_selected_node_family(self.node.id, self.family));
         lease
     }
 
@@ -773,7 +773,7 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -815,7 +815,7 @@ async fn shared_source_uplink_stall_restarts_after_progress() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -854,7 +854,7 @@ async fn shared_source_admitted_progress_clears_the_stall_run() {
         .map(|entry| Arc::clone(entry.value()))
         .unwrap();
     owner.set_send_timeout_for_test(Duration::from_millis(20));
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -899,7 +899,7 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -1072,7 +1072,7 @@ async fn shared_source_idle_flow_timeout_keeps_active_sibling_and_node_health() 
     let ea = f.flow(0, b"a-first").await;
     let eb = f.flow(1, b"b-first").await;
     let transport = f.transport();
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -1114,8 +1114,8 @@ async fn shared_source_idle_flow_timeout_keeps_active_sibling_and_node_health() 
         f.alive
             .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
             .len(),
-        2,
-        "only the two injected failures are recorded"
+        5,
+        "only the five injected failures are recorded"
     );
     // The sibling still carries traffic and its replies are delivered.
     f.enqueue(client, b, b"b-after-a");
@@ -1136,7 +1136,7 @@ async fn shared_source_congested_sends_refresh_idle_deadlines() {
     let (client, target) = (f.client(), f.target(0));
     let endpoint = f.flow(0, b"first").await;
     let transport = f.transport();
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -1187,7 +1187,7 @@ async fn shared_source_congested_sends_refresh_idle_deadlines() {
         f.alive
             .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
             .len(),
-        2
+        5
     );
     // Clearing congestion delivers on the same flow again.
     transport.set_congestion(false);

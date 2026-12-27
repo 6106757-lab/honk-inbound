@@ -508,17 +508,25 @@ impl ConnectionTracker {
     /// after registration — so it is only matched when the session itself
     /// dialled the node directly. `network` optionally restricts the
     /// snapshot to one liveness dimension (see
-    /// [`ConnectionEntry::selection_network`]).
+    /// [`ConnectionEntry::selection_network`]). `family` optionally
+    /// restricts it to rows whose destination rides that address family:
+    /// a `(DataUdp, V6)` death must close only V6-destination rows, never a
+    /// live V4 flow (e.g. a V4 Telegram call) on the same node. Rows whose
+    /// destination names no socket address match only unfiltered snapshots.
     pub(crate) fn snapshot_node(
         &self,
         node: &str,
         network: Option<SelectionNetwork>,
+        family: Option<honk_outbound::alive::IpVersion>,
     ) -> Vec<SelectedConnection> {
         self.entries
             .iter()
             .filter_map(|tracked| {
                 let owner = tracked.owner.as_ref()?;
                 (network.is_none_or(|network| tracked.entry.selection_network() == network)
+                    && family.is_none_or(|family| {
+                        Self::destination_family(&tracked.entry) == Some(family)
+                    })
                     && (tracked.entry.proxy == node
                         || tracked
                             .entry
@@ -531,6 +539,16 @@ impl ConnectionTracker {
                 })
             })
             .collect()
+    }
+
+    /// Address family the row's destination socket rides. `None` when the
+    /// destination is not a parseable socket address (no family evidence).
+    fn destination_family(entry: &ConnectionEntry) -> Option<honk_outbound::alive::IpVersion> {
+        let addr: SocketAddr = entry.destination.parse().ok()?;
+        Some(match addr.ip().to_canonical() {
+            IpAddr::V4(_) => honk_outbound::alive::IpVersion::V4,
+            IpAddr::V6(_) => honk_outbound::alive::IpVersion::V6,
+        })
     }
 
     #[cfg(any(test, feature = "native-api", feature = "clash-api"))]
@@ -842,7 +860,7 @@ mod tests {
             dead_signal.finish(true);
         });
 
-        let selected = tracker.snapshot_node("dead-node", None);
+        let selected = tracker.snapshot_node("dead-node", None, None);
         assert_eq!(selected.len(), 1, "only the owned row on the dead node");
         for selected in selected {
             // The transport owner, not this call, owns completion.
@@ -854,7 +872,7 @@ mod tests {
             "the dead node's flow is closed"
         );
         assert_eq!(
-            tracker.snapshot_node("other-node", None).len(),
+            tracker.snapshot_node("other-node", None, None).len(),
             1,
             "the other node's flow is untouched"
         );
@@ -885,7 +903,7 @@ mod tests {
             grouped_signal.finish(true);
         });
 
-        let selected = tracker.snapshot_node("dead-node", None);
+        let selected = tracker.snapshot_node("dead-node", None, None);
         assert_eq!(
             selected.len(),
             1,
@@ -918,7 +936,7 @@ mod tests {
 
         let ids = |network| {
             let mut ids: Vec<String> = tracker
-                .snapshot_node("node", network)
+                .snapshot_node("node", network, None)
                 .into_iter()
                 .map(|selected| selected.id)
                 .collect();
@@ -931,6 +949,59 @@ mod tests {
 
         tracker.remove(&tcp_id);
         tracker.remove(&udp_id);
+    }
+
+    #[tokio::test]
+    async fn node_death_snapshot_separates_udp_destination_families() {
+        use honk_outbound::alive::IpVersion;
+        let tracker = ConnectionTracker::new();
+        let mut udp_v4 = test_entry_proxy("udp-v4", "udp", "node");
+        udp_v4.destination = "91.108.13.57:1400".into();
+        let mut udp_v6 = test_entry_proxy("udp-v6", "udp", "node");
+        udp_v6.destination = "[2001:67c:4e8:f004::9]:1400".into();
+        let mut tcp_v6 = test_entry_proxy("tcp-v6", "tcp", "node");
+        tcp_v6.destination = "[2001:67c:4e8:f004::9]:443".into();
+        let (udp_v4_id, _c1, _s1) = inbound_owner(&tracker, udp_v4);
+        let (udp_v6_id, _c2, _s2) = inbound_owner(&tracker, udp_v6);
+        let (tcp_v6_id, _c3, _s3) = inbound_owner(&tracker, tcp_v6);
+        let mut unparsed = test_entry_proxy("udp-unparsed", "udp", "node");
+        unparsed.destination = "destination-without-socket".into();
+        let (unparsed_id, _c4, _s4) = inbound_owner(&tracker, unparsed);
+
+        let ids = |network, family| {
+            let mut ids: Vec<String> = tracker
+                .snapshot_node("node", network, family)
+                .into_iter()
+                .map(|selected| selected.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            ids(Some(SelectionNetwork::Udp), Some(IpVersion::V6)),
+            ["udp-v6"],
+            "a V6 UDP death closes only V6-destination UDP rows"
+        );
+        assert_eq!(
+            ids(Some(SelectionNetwork::Udp), Some(IpVersion::V4)),
+            ["udp-v4"],
+            "a V4 UDP death closes only V4-destination UDP rows"
+        );
+        assert_eq!(
+            ids(Some(SelectionNetwork::Udp), None),
+            ["udp-unparsed", "udp-v4", "udp-v6"],
+            "an unfiltered UDP snapshot keeps every UDP row"
+        );
+        assert_eq!(
+            ids(Some(SelectionNetwork::Tcp), None),
+            ["tcp-v6"],
+            "TCP rows are not narrowed by UDP family filtering"
+        );
+
+        tracker.remove(&udp_v4_id);
+        tracker.remove(&udp_v6_id);
+        tracker.remove(&tcp_v6_id);
+        tracker.remove(&unparsed_id);
     }
 
     #[test]

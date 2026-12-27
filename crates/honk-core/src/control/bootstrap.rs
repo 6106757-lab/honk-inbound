@@ -378,17 +378,18 @@ impl ControlPlane {
         let config_for_purge = self.config.clone();
         let runtime_registry = self.runtime_registry.clone();
         self.alive_set.set_death_callback(Some(Box::new(
-            move |node_id: uuid::Uuid, name: &str, domain: ProbeDomain| {
+            move |node_id: uuid::Uuid, name: &str, domain: ProbeDomain, ipver: IpVersion| {
                 // Group selection tracks TCP and UDP liveness independently
-                // (`SelectionNetwork::from_probe_domain` owns the mapping), so
-                // only the dead domain's work is retired: the UDP dimension
-                // owns the pooled UDP endpoints and UDP-riding rows; the TCP
-                // dimension owns the TCP ready pool, bare preconnect and
-                // remaining (TCP-riding) rows.
+                // (`SelectionNetwork::from_probe_domain` owns the mapping), and
+                // UDP liveness is further split by address family, so only
+                // the dead (domain, family) work is retired: a UDP-family
+                // death owns the pooled UDP endpoints and UDP-riding rows of
+                // that family alone; the TCP dimension owns the TCP ready
+                // pool, bare preconnect and remaining (TCP-riding) rows.
                 let network = SelectionNetwork::from_probe_domain(domain);
                 match network {
                     SelectionNetwork::Udp => {
-                        udp_pool.remove_by_node(node_id);
+                        udp_pool.remove_by_node_family(node_id, ipver);
                     }
                     SelectionNetwork::Tcp => {
                         let generation = runtime_registry.read().generation();
@@ -401,12 +402,17 @@ impl ControlPlane {
                         pool.purge_node(node_addr.as_deref(), generation, node_id);
                     }
                 }
-                // In-flight flows on the dead domain must end now, not when
-                // the kernel gives up on them: close every tracked
+                // In-flight flows on the dead (domain, family) must end now,
+                // not when the kernel gives up on them: close every tracked
                 // connection on the node whose liveness dimension died so
-                // the client re-dials through a live one. The transport
-                // owner, not this synchronous callback, owns completion.
-                for selected in tracker.snapshot_node(name, Some(network)) {
+                // the client re-dials through a live one. UDP rows are
+                // additionally narrowed to the dead address family so a V6
+                // death cannot tear down live V4 flows on the same node.
+                let family = match network {
+                    SelectionNetwork::Udp => Some(ipver),
+                    SelectionNetwork::Tcp => None,
+                };
+                for selected in tracker.snapshot_node(name, Some(network), family) {
                     drop(tracker.start_close(selected));
                 }
             },
