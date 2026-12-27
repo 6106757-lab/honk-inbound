@@ -51,7 +51,7 @@ use crate::control::udp_endpoint::{DatagramPayload, EndpointReservation, queue_n
 use crate::control::udp_ingress::try_admit_udp_slow_path;
 use crate::ebpf::UdpFlowOwner;
 use honk_config::UdpHost;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,11 @@ const MAX_FLOWS_PER_SESSION: usize = 256;
 const MAX_DATAGRAM: usize = 65535;
 /// Sweep interval for idle flows.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+/// Renewal interval for one UDP ASSOCIATE control connection. At each
+/// interval boundary the association is kept alive for another interval
+/// while a live pooled UDP flow remains under it, and reclaimed when none
+/// does; this is not a per-datagram sliding expiry.
+const SESSION_RENEWAL_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Encode a SOCKS5 address (`ATYP` + `ADDR`) into `out`.
 pub(super) fn encode_address(out: &mut Vec<u8>, ip: IpAddr) {
@@ -467,11 +472,31 @@ async fn resolve_target(
     }
 }
 
+/// Whether the association still carries a live pooled UDP flow when its
+/// session renewal boundary arrives.
+///
+/// Liveness is read from the shared pool rather than from the window
+/// bookkeeping: a window record can be evicted at `MAX_FLOWS_PER_SESSION` or
+/// swept after `FLOW_IDLE_TIMEOUT` while its pooled endpoint is still alive,
+/// and a record can briefly outlive an endpoint that is already retiring.
+/// Every datagram routed to this session carries the association's UDP
+/// source socket as its peer, and the pool keys endpoints by that client
+/// socket, so any live pooled endpoint under a peer this session served is a
+/// live flow under this association.
+fn association_has_live_flow(handle: &ControlPlaneHandle, peers: &HashSet<SocketAddr>) -> bool {
+    peers
+        .iter()
+        .any(|peer| handle.udp_pool.has_live_endpoint_for_client(*peer))
+}
+
 /// Serve one UDP ASSOCIATE control connection. Returns when the client closes
-/// the TCP control connection (which terminates the association). The loop is
-/// only a window: it parses the header, resolves the target IP, admits
-/// against the shared slow-path budget and hands the datagram to the shared
-/// UDP pipeline. Routing, dialing, tracking and replies all live there.
+/// the TCP control connection (which terminates the association), or at a
+/// renewal boundary when the association no longer carries any live pooled
+/// UDP flow. Each boundary with a live flow renews the association for a
+/// full `SESSION_RENEWAL_INTERVAL` rather than ending it. The loop is only a
+/// window: it parses the header, resolves the target IP, admits against the
+/// shared slow-path budget and hands the datagram to the shared UDP
+/// pipeline. Routing, dialing, tracking and replies all live there.
 pub(super) async fn serve_udp_associate(
     stream: &mut tokio::net::TcpStream,
     client_addr: SocketAddr,
@@ -479,6 +504,27 @@ pub(super) async fn serve_udp_associate(
     handle: &ControlPlaneHandle,
     relay: &Arc<UdpRelay>,
     deadline: Instant,
+) -> anyhow::Result<()> {
+    serve_udp_associate_with_lifetime(
+        stream,
+        client_addr,
+        hint,
+        handle,
+        relay,
+        deadline,
+        SESSION_RENEWAL_INTERVAL,
+    )
+    .await
+}
+
+async fn serve_udp_associate_with_lifetime(
+    stream: &mut tokio::net::TcpStream,
+    client_addr: SocketAddr,
+    hint: Option<SocketAddr>,
+    handle: &ControlPlaneHandle,
+    relay: &Arc<UdpRelay>,
+    deadline: Instant,
+    lifetime: Duration,
 ) -> anyhow::Result<()> {
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::unbounded_channel::<Datagram>();
@@ -516,13 +562,18 @@ pub(super) async fn serve_udp_associate(
     // idle flows itself; the window only remembers enough to retire its own
     // flows when the association ends.
     let mut flows: HashMap<WindowFlowKey, WindowFlow> = HashMap::new();
+    // UDP source sockets this association served datagrams from (a NAT rebind
+    // changes the port, so remember every one). The pool keys endpoints by
+    // this client socket; liveness checks scan these peers.
+    let mut seen_peers: HashSet<SocketAddr> = HashSet::new();
     let mut control_byte = [0u8; 1];
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Never let the control connection outlive the handshake deadline plus a
     // hard ceiling; a client that parks the TCP channel forever must not pin
-    // transports indefinitely.
-    let session_deadline = deadline + Duration::from_secs(3600);
+    // transports indefinitely. At the boundary the association is renewed
+    // for another interval while it still carries a live pooled UDP flow.
+    let mut session_deadline = deadline + lifetime;
 
     loop {
         tokio::select! {
@@ -535,7 +586,14 @@ pub(super) async fn serve_udp_associate(
                     Ok(_) => continue,
                 }
             }
-            _ = tokio::time::sleep_until(session_deadline) => break,
+            _ = tokio::time::sleep_until(session_deadline) => {
+                if association_has_live_flow(handle, &seen_peers) {
+                    session_deadline += lifetime;
+                    tracing::debug!(session_id, "入站 UDP 关联到达整点仍有活跃流，续期");
+                    continue;
+                }
+                break;
+            }
             _ = sweep.tick() => {
                 let now = Instant::now();
                 // Only the window's own records go; the pool retires its
@@ -567,6 +625,7 @@ pub(super) async fn serve_udp_associate(
                     break;
                 }
                 let Some((peer, bytes)) = datagram else { break; };
+                seen_peers.insert(peer);
                 let prepared = match parse_udp_datagram(&bytes) {
                     Ok(value) => value,
                     Err(reason) => {
@@ -959,6 +1018,16 @@ mod tests {
         peer: SocketAddr,
         hint: Option<SocketAddr>,
     ) -> AssociateHarness {
+        start_associate_with_lifetime(handle, relay, peer, hint, SESSION_RENEWAL_INTERVAL).await
+    }
+
+    async fn start_associate_with_lifetime(
+        handle: &ControlPlaneHandle,
+        relay: &Arc<UdpRelay>,
+        peer: SocketAddr,
+        hint: Option<SocketAddr>,
+        lifetime: Duration,
+    ) -> AssociateHarness {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = listener.local_addr().unwrap();
         let connect = tokio::spawn(async move { TcpStream::connect(local).await.unwrap() });
@@ -978,13 +1047,14 @@ mod tests {
         let serve_handle = handle.clone();
         let serve_relay = Arc::clone(relay);
         let serve_task = tokio::spawn(async move {
-            serve_udp_associate(
+            serve_udp_associate_with_lifetime(
                 &mut server_stream,
                 peer,
                 hint,
                 &serve_handle,
                 &serve_relay,
                 Instant::now(),
+                lifetime,
             )
             .await
         });
@@ -1764,5 +1834,216 @@ mod tests {
         for index in 0..MAX_FLOWS_PER_SESSION + 1 {
             handle.udp_pool.remove(peer, target_at(index));
         }
+    }
+
+    /// At the session renewal boundary a live pooled flow keeps the
+    /// association alive for another interval instead of ending it.
+    #[tokio::test]
+    async fn socks5_associate_renews_deadline_while_flow_is_alive() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let lifetime = Duration::from_millis(120);
+        let harness = start_associate_with_lifetime(&handle, &relay, peer, None, lifetime).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"alive"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        // Cross two renewal boundaries: a live flow must renew each time.
+        tokio::time::sleep(lifetime * 2 + Duration::from_millis(100)).await;
+        assert!(
+            !harness.serve_task.is_finished(),
+            "a live pooled flow must renew the association past its deadline"
+        );
+        assert!(handle.udp_pool.contains(peer, target));
+        assert!(
+            relay
+                .sessions
+                .lock()
+                .await
+                .get(&peer.ip())
+                .is_some_and(|list| list.iter().any(|entry| entry.id == harness.session_id)),
+            "the renewed association must stay registered"
+        );
+        end_associate(harness).await;
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer, target)
+        })
+        .await;
+        handle.udp_pool.remove(peer, target);
+    }
+
+    /// At the session renewal boundary with no live pooled flow the
+    /// association is reclaimed (the control connection ends and its flows
+    /// are retired), even while a fresh window record still names the flow.
+    #[tokio::test]
+    async fn socks5_associate_reclaims_at_deadline_without_live_flow() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let lifetime = Duration::from_millis(150);
+        let harness = start_associate_with_lifetime(&handle, &relay, peer, None, lifetime).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"gone"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let session_id = harness.session_id;
+        // The pooled endpoint dies before the boundary while the window
+        // record is still recent: only the pool decides liveness.
+        handle.udp_pool.remove(peer, target);
+        poll_until(Duration::from_secs(2), || {
+            handle.udp_pool.endpoint_identity(peer, target).is_none()
+        })
+        .await;
+        let AssociateHarness {
+            serve_task,
+            control_client,
+            ..
+        } = harness;
+        let result = tokio::time::timeout(Duration::from_secs(2), serve_task)
+            .await
+            .expect("association without a live flow must end at the boundary")
+            .expect("serve task must not panic");
+        assert!(result.is_ok());
+        assert!(
+            !handle.udp_pool.contains(peer, target),
+            "no live flow may remain after reclaim"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let registered = relay
+                    .sessions
+                    .lock()
+                    .await
+                    .get(&peer.ip())
+                    .is_some_and(|list| list.iter().any(|entry| entry.id == session_id));
+                if !registered {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("registration must be removed after reclaim");
+        drop(control_client);
+    }
+
+    /// With no UDP flow ever opened, the association ends at its renewal
+    /// boundary without waiting for the client to close the control channel.
+    #[tokio::test]
+    async fn socks5_associate_reclaims_at_deadline_with_no_flows() {
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                sends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let lifetime = Duration::from_millis(80);
+        let harness = start_associate_with_lifetime(&handle, &relay, peer, None, lifetime).await;
+        let AssociateHarness {
+            serve_task,
+            control_client,
+            ..
+        } = harness;
+        let result = tokio::time::timeout(Duration::from_secs(2), serve_task)
+            .await
+            .expect("association without flows must end at its deadline")
+            .expect("serve task must not panic");
+        assert!(result.is_ok());
+        drop(control_client);
+    }
+
+    /// Association liveness is read from the pool, not from the window: a
+    /// pooled flow whose window record and claim were released still keeps
+    /// the association alive, and another peer does not.
+    #[tokio::test]
+    async fn association_liveness_reads_live_pool_not_window_record() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        assert!(!association_has_live_flow(&handle, &HashSet::new()));
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"live"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let (token, generation) = handle
+            .udp_pool
+            .endpoint_identity(peer, target)
+            .expect("flow must be live in the pool");
+        assert!(relay.release_flow((peer, target), harness.session_id, token, generation));
+        let peers = HashSet::from([peer]);
+        let other_peer: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        assert!(
+            association_has_live_flow(&handle, &peers),
+            "pooled flow stays live after its window record is dropped"
+        );
+        assert!(
+            !association_has_live_flow(&handle, &HashSet::from([other_peer])),
+            "another association's peer must not keep this one alive"
+        );
+        handle.udp_pool.remove(peer, target);
+        assert!(!association_has_live_flow(&handle, &peers));
+        end_associate(harness).await;
+        handle.udp_pool.remove(peer, target);
     }
 }

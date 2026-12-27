@@ -1403,6 +1403,26 @@ impl UdpEndpointPool {
         }
     }
 
+    /// Whether any live pooled endpoint (Initializing, or Ready and not
+    /// dead) uses `client` as its client socket. A SOCKS5 UDP ASSOCIATE
+    /// renews its session deadline from live flows; a flow whose window
+    /// record was evicted or swept can still be alive in the pool.
+    pub(in crate::control) fn has_live_endpoint_for_client(&self, client: SocketAddr) -> bool {
+        self.endpoints.iter().any(|entry| {
+            let key = entry.key();
+            key.client_ip() == client.ip()
+                && key.client_port == client.port()
+                && match entry.value() {
+                    EndpointEntry::Initializing(_) => true,
+                    EndpointEntry::Ready(ready) => {
+                        ready.alive.load(Ordering::Acquire)
+                            && !ready.endpoint.dead.load(Ordering::Acquire)
+                    }
+                    EndpointEntry::Retiring { .. } => false,
+                }
+        })
+    }
+
     #[cfg(test)]
     pub(in crate::control) fn get(
         &self,

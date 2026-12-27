@@ -1686,6 +1686,59 @@ async fn udp_init_lease_commit_before_cancellation_keeps_ready_endpoint() {
 }
 
 #[tokio::test]
+async fn pool_live_client_lookup_covers_initializing_and_ready() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = StatsManager::new();
+    let client = make_addr("10.0.0.1", 12345);
+    let same_ip_other_port = make_addr("10.0.0.1", 12346);
+    let other_ip = make_addr("10.0.0.2", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    assert!(!pool.has_live_endpoint_for_client(client));
+
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("cold tuple must reserve an initializer"),
+    };
+    assert!(
+        pool.has_live_endpoint_for_client(client),
+        "Initializing endpoint counts as live"
+    );
+    assert!(!pool.has_live_endpoint_for_client(same_ip_other_port));
+    assert!(!pool.has_live_endpoint_for_client(other_ip));
+
+    let relay = make_addr("192.168.1.1", 1080);
+    let endpoint = Arc::new(UdpEndpoint::new(
+        Arc::new(ScriptedPacketTransport::new(relay, []))
+            as Arc<dyn honk_outbound::proxy::PacketTransport>,
+        relay,
+        TEST_NODE_ID,
+    ));
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    drop(lease);
+    assert!(
+        pool.has_live_endpoint_for_client(client),
+        "Ready endpoint counts as live"
+    );
+
+    assert!(
+        pool.endpoint_identity(client, dst).is_some(),
+        "fixture must hold a live identity"
+    );
+    endpoint.kill(false);
+    assert!(
+        !pool.has_live_endpoint_for_client(client),
+        "an endpoint marked dead is not live"
+    );
+
+    pool.remove(client, dst);
+    assert!(
+        !pool.has_live_endpoint_for_client(client),
+        "a Retiring endpoint is not live"
+    );
+}
+
+#[tokio::test]
 async fn udp_init_lease_abort_and_panic_release_generation_for_reuse() {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
