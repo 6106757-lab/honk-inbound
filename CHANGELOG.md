@@ -6,6 +6,17 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.4-rc.2] - 2026-12-27
+
+### Fixed
+
+- A reload releases its retired DNS generation and old outbound registry instead of keeping them alive for several more reloads, and the pool retirement bookkeeping no longer grows without bound.
+- Closing a reload race where a wakeup between the check and the wait could strand a retirement supervisor and pin an old generation forever.
+- A node death in one liveness domain no longer tears down the other domain's flows: a TCP probe failure clears only tracked TCP rows and leaves the UDP pool running, and a UDP probe failure clears only the UDP pool.
+- Idle UDP flows are reclaimed by deadline: a userspace expiry queue fed by conn-state creation events retires one-shot flows (including kernel direct-offload QUIC flows) without waiting for a later packet or the janitor sweep.
+- Pure kernel direct-offload UDP cache entries expire after 20 s and are rebuilt in place on the next packet.
+- TPROXY accepted sockets share one client liveness policy with mixed listeners (60 s idle, 10 s x 3 keepalive, 120 s TCP_USER_TIMEOUT).
+
 ## [0.2.4-rc.1] - 2026-12-22
 
 ### Changed
@@ -451,7 +462,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.1...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.2...HEAD
+[0.2.4-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.1...v0.2.4-rc.2
 [0.2.4-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.3...v0.2.4-rc.1
 [0.2.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.4...v0.2.3
 [0.2.3-rc.4]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.3...v0.2.3-rc.4
