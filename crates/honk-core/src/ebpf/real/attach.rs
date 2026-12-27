@@ -353,7 +353,12 @@ impl RealEbpfBackend {
             }
         };
         let (expiry_tx, expiry_rx) = tokio::sync::mpsc::channel(RETIRE_BATCH_CAPACITY);
-        let event_flush_handle = Some(tokio::spawn(consume_dae_events(event_fd, expiry_tx)));
+        // Create notifications are one per flow state change; a deeper queue
+        // absorbs a new-flow burst without falling back to janitor sweeping.
+        let (created_tx, created_rx) = tokio::sync::mpsc::channel(RETIRE_BATCH_CAPACITY * 4);
+        let event_flush_handle = Some(tokio::spawn(consume_dae_events(
+            event_fd, expiry_tx, created_tx,
+        )));
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
 
         Ok(Self {
@@ -371,6 +376,7 @@ impl RealEbpfBackend {
             log_flush_handle,
             event_flush_handle,
             expiry_hints: Some(expiry_rx),
+            flow_created: Some(created_rx),
             retirement_grace_inner,
             retirement_owner: 0,
             retirement_failed: false,
