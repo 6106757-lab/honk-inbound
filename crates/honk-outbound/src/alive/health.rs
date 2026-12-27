@@ -55,7 +55,7 @@ impl AliveDialerSet {
             if let Some(cb) = cb
                 && should_notify()
             {
-                cb(node_id, &name);
+                cb(node_id, &name, domain);
             }
         }
     }
