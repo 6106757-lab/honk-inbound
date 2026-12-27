@@ -3217,7 +3217,7 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
         let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(4);
         pool.set_remove_sink(removed_tx);
         let callback_pool = Arc::clone(&pool);
-        alive.set_death_callback(Some(Box::new(move |node_id, _name| {
+        alive.set_death_callback(Some(Box::new(move |node_id, _name, _| {
             callback_pool.remove_by_node(node_id);
         })));
         // DataUdp retires on the 50th traffic failure; the driver supplies the last one.

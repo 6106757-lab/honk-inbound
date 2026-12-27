@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     auxiliary::auxiliary_expired,
-    event::{send_dae_event, send_flow_expired},
+    event::{send_dae_event, send_flow_created, send_flow_expired},
     maps::{
         CONN_STATE_MAP, CONNTRACK_ARGS_MAP, TCP_PUBLISHING, increment_bpf_stat, tuple_retiring,
     },
@@ -17,12 +17,12 @@ use aya_ebpf_bindings::{
     helpers::{bpf_ktime_get_ns, bpf_spin_lock, bpf_spin_unlock},
 };
 use honk_ebpf_common::{
+    RoutingMeta,
     conn::{
         BpfStatsKey, ConnState, FlowMapValue, OCCUPANCY_INSERTS, TCP_SYN_ORIGINAL_INTERCEPT,
         TcpState, tcp_conn_state_expired,
     },
     redirect_need::TuplesKey,
-    RoutingMeta,
 };
 use network_types::tcp::TcpHdr;
 
@@ -318,6 +318,12 @@ fn observe_tcp(
             return core::ptr::null_mut();
         }
     }
+    if fin_rst && unsafe { (*output).state } == TcpState::TcpStateClosing as u8 {
+        // An established tuple entered CLOSING: its deadline shortens from the
+        // 120 s active backstop to 10 s, so re-arm the userspace expiry queue
+        // for this incarnation (one event per closing transition, not per packet).
+        send_flow_created(key, incarnation);
+    }
     output
 }
 
@@ -374,15 +380,13 @@ fn publish_fresh_tcp(
         }
         // dir(0) + state(TcpStateActive = 0) + flags(0) + token(0): bytes 0..8.
         (output.cast::<u64>()).write_unaligned(0); // Z @0
-        (
-            &raw mut (*output).trace_id).write_unaligned(if has_routing {
-                args.trace_id
-            } else if ptr_opt.is_some() {
-                u32::MAX
-            } else {
-                0
-            },
-        ); // R
+        (&raw mut (*output).trace_id).write_unaligned(if has_routing {
+            args.trace_id
+        } else if ptr_opt.is_some() {
+            u32::MAX
+        } else {
+            0
+        }); // R
         (&raw mut (*output).reserved).write_unaligned(0); // Z @68
     }
     if has_routing {
@@ -423,6 +427,9 @@ fn publish_fresh_tcp(
         );
         return core::ptr::null_mut();
     }
+    // The tuple's conn-state now belongs to this fresh incarnation: arm the
+    // userspace deadline queue once (never per packet).
+    send_flow_created(key, incarnation);
     output
 }
 

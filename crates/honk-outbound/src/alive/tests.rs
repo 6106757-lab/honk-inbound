@@ -1691,7 +1691,7 @@ async fn removed_node_discards_collections_and_late_probe_results() {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }));
         let calls = Arc::clone(&callbacks);
-        set.set_death_callback(Some(Box::new(move |_, _| {
+        set.set_death_callback(Some(Box::new(move |_, _, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
 
@@ -1761,7 +1761,7 @@ async fn late_http_probe_preserves_unregistered_traffic_health() {
         }
         let deaths = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = Arc::clone(&deaths);
-        set.set_death_callback(Some(Box::new(move |_, _| {
+        set.set_death_callback(Some(Box::new(move |_, _, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
         release.notify_one();
@@ -1901,7 +1901,7 @@ fn recovered_traffic_suppresses_a_pending_probe_death_notification() {
     }));
     let deaths = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = Arc::clone(&deaths);
-    set.set_death_callback(Some(Box::new(move |_, _| {
+    set.set_death_callback(Some(Box::new(move |_, _, _| {
         calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     })));
     let history = set.probe_history.write();
@@ -1956,7 +1956,7 @@ async fn reentrant_probe_callbacks_cannot_update_replacement_registration() {
         };
         let deaths = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = Arc::clone(&deaths);
-        set.set_death_callback(Some(Box::new(move |_, _| {
+        set.set_death_callback(Some(Box::new(move |_, _, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
         let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2235,9 +2235,11 @@ fn test_death_callback_fires_on_flip_only() {
     let set = AliveDialerSet::new();
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let calls2 = calls.clone();
-    set.set_death_callback(Some(Box::new(move |node: Uuid, _name: &str| {
-        calls2.lock().unwrap().push(node);
-    })));
+    set.set_death_callback(Some(Box::new(
+        move |node: Uuid, _name: &str, _domain: ProbeDomain| {
+            calls2.lock().unwrap().push(node);
+        },
+    )));
 
     // Unregistered → outside grace; TCP probe threshold is 3. mark_dead
     // covers both IP versions → one call per flipped (domain, ipver).
@@ -2269,9 +2271,11 @@ fn test_death_callback_skipped_while_udp_sibling_alive() {
     let set = AliveDialerSet::new();
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let calls2 = calls.clone();
-    set.set_death_callback(Some(Box::new(move |node: Uuid, _name: &str| {
-        calls2.lock().unwrap().push(node);
-    })));
+    set.set_death_callback(Some(Box::new(
+        move |node: Uuid, _name: &str, _domain: ProbeDomain| {
+            calls2.lock().unwrap().push(node);
+        },
+    )));
 
     set.mark_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4);
     for _ in 0..3 {
@@ -2290,6 +2294,49 @@ fn test_death_callback_skipped_while_udp_sibling_alive() {
         calls.lock().unwrap().len(),
         1,
         "the purge fires once both UDP domains are dead"
+    );
+}
+
+/// TCP liveness is independent from UDP liveness: a TCP-domain death is
+/// reported with `ProbeDomain::Tcp` even while the node's UDP domains are
+/// explicitly alive, and UDP-domain deaths keep their own reported domain.
+#[test]
+fn test_death_callback_reports_the_dead_domain() {
+    let set = AliveDialerSet::new();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls2 = calls.clone();
+    set.set_death_callback(Some(Box::new(
+        move |node: Uuid, _name: &str, domain: ProbeDomain| {
+            calls2.lock().unwrap().push((node, domain));
+        },
+    )));
+
+    set.mark_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+    set.mark_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4);
+    for _ in 0..3 {
+        set.mark_dead_for(id(1), ProbeDomain::Tcp, IpVersion::V4);
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![(id(1), ProbeDomain::Tcp)],
+        "a TCP-domain death is reported as Tcp while UDP is still alive"
+    );
+
+    for _ in 0..3 {
+        set.mark_dead_for(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "the DataUdp death is held back while its alive sibling carries UDP"
+    );
+    for _ in 0..3 {
+        set.mark_dead_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4);
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![(id(1), ProbeDomain::Tcp), (id(1), ProbeDomain::DnsUdp)],
+        "the UDP-domain death reports its own domain"
     );
 }
 
