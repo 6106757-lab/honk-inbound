@@ -179,8 +179,16 @@ pub struct UdpProbeOutcome {
     /// Independent data-path handshake result; `None` when not run (no HTTPS
     /// check URL, no Score group, or target policy skips it).
     pub data_path: Option<anyhow::Result<Duration>>,
-    /// Qualified DNS and data measurements, captured before legacy family fanout.
+    /// Qualified DNS and data measurements.
     pub observations: [Option<HealthObservation>; 2],
+    /// Address family the DNS exchange actually probed (the check target's
+    /// family). `None` when no DNS exchange ran, or when the attempt failed
+    /// before any target family was resolved — such a local/protocol failure
+    /// carries no family attribution and applies to both families.
+    pub dns_family: Option<IpVersion>,
+    /// Address family the data-path handshake actually probed. `None` under
+    /// the same rules as `dns_family`.
+    pub data_family: Option<IpVersion>,
 }
 
 /// Trait for UDP-based health check probing through proxy nodes.
@@ -225,14 +233,15 @@ const fn probe_failure_threshold(domain: ProbeDomain) -> u32 {
 
 /// Returns the failure threshold for traffic-based health checks.
 ///
-/// Three consecutive real-traffic failures with no success in between
-/// isolate the node (alive = false) in every domain: one or two failures
-/// can be a transient glitch or a target-side reset, and any success
-/// resets the streak, so a healthy node never accumulates to three.
-/// Recovery is left to the health-check probe, whose first success
-/// revives the node.
+/// Six consecutive real-traffic failures with no success in between
+/// isolate the node (alive = false) in that domain/family: a few failures
+/// in a row are common on lossy paths, target-side resets, or a burst of
+/// flows racing a node's outage/recovery, and each one used to kill live
+/// calls on the same node. Any success resets the streak, so a healthy node
+/// never accumulates to six. Recovery is left to the health-check probe,
+/// whose first success revives the node.
 const fn traffic_failure_threshold(_domain: ProbeDomain) -> u32 {
-    3
+    6
 }
 
 #[derive(Debug, Clone)]
@@ -304,11 +313,12 @@ type EbpfAliveCallback = dyn Fn(Uuid, u8, u32, u32, bool) + Send + Sync;
 
 /// Callback fired when a node's (domain, ip-version) state flips
 /// alive→dead on the probe path (same trigger as the eBPF connectivity
-/// push). Carries the NodeId, the registered display name for logs, and
-/// the domain that died: TCP and UDP liveness are tracked separately, so
-/// honk-core only purges what belongs to that domain. Fires once per
+/// push). Carries the NodeId, the registered display name for logs, the
+/// domain that died, and the address family that died: TCP/UDP liveness and
+/// the V4/V6 families are tracked separately, so honk-core only purges what
+/// belongs to that (domain, ip-version) pair. Fires once per
 /// domain/ip-version flip — handlers must be idempotent.
-type DeathCallback = dyn Fn(Uuid, &str, ProbeDomain) + Send + Sync;
+type DeathCallback = dyn Fn(Uuid, &str, ProbeDomain, IpVersion) + Send + Sync;
 
 /// Resolves custom-check members with concrete leaf IDs and optional captured
 /// native group/member identities; display tags are not node lookup keys.

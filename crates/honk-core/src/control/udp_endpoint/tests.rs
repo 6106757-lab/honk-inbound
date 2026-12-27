@@ -2669,9 +2669,10 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
-    // Two failures already sit on the node; a reply-idle expiry must not
-    // supply the third one and mark DataUdp dead.
-    for _ in 0..2 {
+    // Five failures already sit on the node (one below the traffic-death
+    // threshold of six); a reply-idle expiry must not supply the sixth and
+    // mark DataUdp dead.
+    for _ in 0..5 {
         alive.report_unavailable_traffic(
             TEST_NODE_ID,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -2699,7 +2700,7 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     );
     assert_eq!(
         history.len(),
-        2,
+        5,
         "a reply-idle timeout must not report the node unavailable"
     );
     assert!(
@@ -2759,7 +2760,7 @@ async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
-    for _ in 0..2 {
+    for _ in 0..5 {
         alive.report_unavailable_traffic(
             TEST_NODE_ID,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -2797,7 +2798,7 @@ async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
                 honk_outbound::alive::IpVersion::V4,
             )
             .len(),
-        2,
+        5,
         "the no-reply timeout must not report the node unavailable"
     );
 }
@@ -3027,7 +3028,7 @@ async fn udp_endpoint_congested_sends_refresh_reply_idle_timeout() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
-    for _ in 0..2 {
+    for _ in 0..5 {
         alive.report_unavailable_traffic(
             TEST_NODE_ID,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -3094,7 +3095,7 @@ async fn udp_endpoint_congested_sends_refresh_reply_idle_timeout() {
                 honk_outbound::alive::IpVersion::V4,
             )
             .len(),
-        2
+        5
     );
     // Once sending stops for a full window, the flow retires as usual.
     tokio::time::advance(REPLY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
@@ -3500,11 +3501,11 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
         let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(4);
         pool.set_remove_sink(removed_tx);
         let callback_pool = Arc::clone(&pool);
-        alive.set_death_callback(Some(Box::new(move |node_id, _name, _| {
+        alive.set_death_callback(Some(Box::new(move |node_id, _name, _, _| {
             callback_pool.remove_by_node(node_id);
         })));
-        // DataUdp retires on the 50th traffic failure; the driver supplies the last one.
-        for _ in 0..2 {
+        // DataUdp retires on the sixth traffic failure; the driver supplies the last one.
+        for _ in 0..5 {
             alive.report_unavailable_traffic(
                 TEST_NODE_ID,
                 honk_outbound::alive::ProbeDomain::DataUdp,
@@ -3868,7 +3869,7 @@ async fn udp_endpoint_node_death_before_dial_sends_nothing() {
         _ => panic!("death-before-dial fixture must initialize"),
     };
     let generation = lease.generation();
-    assert!(lease.bind_selected_node(DEAD_NODE_ID));
+    assert!(lease.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4));
     // Simulate death winning immediately after bind, before dial await.
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(
@@ -3928,7 +3929,7 @@ async fn udp_endpoint_node_death_during_dial_sends_nothing() {
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("death-during-dial fixture must initialize"),
     };
-    assert!(lease.bind_selected_node(DEAD_NODE_ID));
+    assert!(lease.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4));
     // Death arrives while dial would be in flight.
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(!lease.still_initializing());
@@ -3977,7 +3978,7 @@ async fn udp_endpoint_node_death_before_commit_sends_nothing() {
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("death-before-commit fixture must initialize"),
     };
-    assert!(lease.bind_selected_node(DEAD_NODE_ID));
+    assert!(lease.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4));
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let endpoint = Arc::new(UdpEndpoint::new(
         transport.clone() as Arc<dyn honk_outbound::proxy::PacketTransport>,
@@ -4148,7 +4149,9 @@ fn test_remove_by_node() {
     assert!(pool.get(make_addr("10.0.0.2", 12345), dst).is_some());
     assert!(initializing.still_initializing());
 
-    assert!(initializing.bind_selected_node(DEAD_NODE_ID));
+    assert!(
+        initializing.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4)
+    );
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(
         !initializing.still_initializing(),
@@ -4156,6 +4159,99 @@ fn test_remove_by_node() {
     );
     assert_eq!(pool.len(), 1);
     drop(initializing);
+}
+
+/// A per-family death retires only the mappings attributed to that family:
+/// Ready endpoints are attributed by their health family (the family their
+/// traffic reports charge), bound Initializing entries by the family bound
+/// with the winner. A (DataUdp, V6) death must never touch the node's live
+/// V4 endpoint, even one whose destination is a V6 address but whose health
+/// family fell back to V4.
+#[test]
+fn test_remove_by_node_family_keeps_other_family_endpoints() {
+    use honk_outbound::alive::IpVersion;
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = StatsManager::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let proxy = Arc::new(
+        rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
+            .unwrap(),
+    );
+    let relay = make_addr("192.168.1.1", 1080);
+    let dst_v4 = make_addr("91.108.13.57", 1400);
+    let dst_v6 = make_addr("[2001:67c:4e8:f004::9]", 1400);
+    let dst_v6_fallback = make_addr("[2001:db8::9]", 443);
+
+    let commit_scored = |client: SocketAddr, dst: SocketAddr, family: IpVersion| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut lease = match pool.reserve_or_enqueue(client, dst, b"test", permit, &stats) {
+            EndpointReservation::Initializing(lease) => lease,
+            _ => panic!("expected a fresh initializer lease"),
+        };
+        let endpoint = Arc::new(UdpEndpoint::new_scored(
+            transport(proxy.clone(), relay),
+            relay,
+            false,
+            DEAD_NODE_ID,
+            family,
+            None,
+        ));
+        assert!(lease.commit_ready(endpoint));
+    };
+    let (v4_client, v6_client, fallback_client) = (
+        make_addr("10.0.0.1", 12345),
+        make_addr("10.0.0.2", 12345),
+        make_addr("10.0.0.3", 12345),
+    );
+    commit_scored(v4_client, dst_v4, IpVersion::V4);
+    commit_scored(v6_client, dst_v6, IpVersion::V6);
+    commit_scored(fallback_client, dst_v6_fallback, IpVersion::V4);
+
+    let bind_initializing = |client: SocketAddr, dst: SocketAddr, family: IpVersion| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let lease = match pool.reserve_or_enqueue(client, dst, b"init", permit, &stats) {
+            EndpointReservation::Initializing(lease) => lease,
+            _ => panic!("expected a fresh initializer lease"),
+        };
+        assert!(lease.bind_selected_node_family(DEAD_NODE_ID, family));
+        lease
+    };
+    let init_v4 = bind_initializing(
+        make_addr("10.0.0.4", 12345),
+        make_addr("8.8.8.8", 53),
+        IpVersion::V4,
+    );
+    let init_v6 = bind_initializing(make_addr("10.0.0.5", 12345), dst_v6, IpVersion::V6);
+
+    pool.remove_by_node_family(DEAD_NODE_ID, IpVersion::V6);
+    assert!(
+        pool.get(v4_client, dst_v4).is_some(),
+        "V6 death must keep the node's V4 endpoint"
+    );
+    assert!(
+        pool.get(fallback_client, dst_v6_fallback).is_some(),
+        "V6 death must keep an endpoint whose health family is V4"
+    );
+    assert!(
+        pool.get(v6_client, dst_v6).is_none(),
+        "V6 death retires the V6-attributed endpoint"
+    );
+    assert!(
+        init_v4.still_initializing(),
+        "V6 death must keep V4-bound Initializing entries"
+    );
+    assert!(
+        !init_v6.still_initializing(),
+        "V6 death retires V6-bound Initializing entries"
+    );
+
+    pool.remove_by_node_family(DEAD_NODE_ID, IpVersion::V4);
+    assert!(pool.get(v4_client, dst_v4).is_none());
+    assert!(pool.get(fallback_client, dst_v6_fallback).is_none());
+    assert!(!init_v4.still_initializing());
+    assert_eq!(pool.len(), 0);
+    drop(init_v4);
+    drop(init_v6);
 }
 
 #[tokio::test]

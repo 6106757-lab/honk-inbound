@@ -630,17 +630,22 @@ impl AliveDialerSet {
     /// for Score group members with an HTTPS check URL — independently runs a
     /// real TLS-in-QUIC handshake against the check target.
     ///
-    /// DNS success marks BOTH UDP domains (DataUdp + DnsUdp, v4+v6) alive and
-    /// records the round-trip latency for URLTest ranking. When the DNS
-    /// target is unreachable but the data-path handshake succeeded, only
-    /// DnsUdp records a probe failure and DataUdp is marked alive from the
-    /// handshake — a blocked `:53` check target must not condemn a working
-    /// UDP path, because excluded nodes receive no traffic that could revive
-    /// them. Total failure records one probe failure against each domain
-    /// (probe threshold 3, exponential backoff via `mark_unavailable_internal`).
-    /// TCP state is never touched. Without an installed prober this is a
-    /// no-op returning `false`, and no state is recorded — nodes keep the
-    /// legacy TCP-fallback selection semantics (see
+    /// DNS success marks BOTH UDP domains (DataUdp + DnsUdp) alive for the
+    /// address family the DNS target actually probed, and records the
+    /// round-trip latency for URLTest ranking. A probe that ran over one
+    /// family never marks the other family alive: a V4-only check target
+    /// cannot prove V6 works, and pretending otherwise flipped V6 alive every
+    /// few seconds on nodes without IPv6 until the next V6 packet killed it.
+    /// When the DNS target is unreachable but the data-path handshake
+    /// succeeded, only DnsUdp records a probe failure (on the DNS family) and
+    /// DataUdp is marked alive from the handshake (on the data family) — a
+    /// blocked `:53` check target must not condemn a working UDP path, because
+    /// excluded nodes receive no traffic that could revive them. Total failure
+    /// records one probe failure against each domain on the family that was
+    /// actually probed (probe threshold 3, exponential backoff via
+    /// `mark_unavailable_internal`). TCP state is never touched. Without an
+    /// installed prober this is a no-op returning `false`, and no state is
+    /// recorded — nodes keep the legacy TCP-fallback selection semantics (see
     /// [`AliveDialerSet::has_udp_state`]).
     pub async fn probe_node_udp(&self, node_id: Uuid, timeout: Duration) -> bool {
         let registration = self.registered.read().get(&node_id).cloned();
@@ -694,6 +699,14 @@ impl AliveDialerSet {
                     .is_err_and(crate::proxy::is_packet_rejection)
             })
         };
+        // Only the family a signal actually probed receives its result. A
+        // `None` family means the attempt failed before a family was resolved
+        // (no probe ran against either family), which stays a node-wide
+        // verdict and covers both families.
+        let families = |family: Option<IpVersion>| match family {
+            Some(family) => vec![family],
+            None => IPVERS.to_vec(),
+        };
         match (measured(outcome.dns), measured(outcome.data_path)) {
             (Some(Ok(elapsed)), _) => {
                 tracing::debug!(
@@ -702,7 +715,7 @@ impl AliveDialerSet {
                     elapsed.as_millis()
                 );
                 for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                    for ipver in IPVERS {
+                    for ipver in families(outcome.dns_family) {
                         self.apply_probe_result(
                             node_id,
                             registration.as_ref(),
@@ -721,7 +734,7 @@ impl AliveDialerSet {
                     data_elapsed.as_millis(),
                     dns_err
                 );
-                for ipver in IPVERS {
+                for ipver in families(outcome.dns_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),
@@ -729,6 +742,8 @@ impl AliveDialerSet {
                         ipver,
                         None,
                     );
+                }
+                for ipver in families(outcome.data_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),
@@ -753,21 +768,25 @@ impl AliveDialerSet {
                         err_msg
                     ),
                 }
-                for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                    for ipver in IPVERS {
-                        self.apply_probe_result(
-                            node_id,
-                            registration.as_ref(),
-                            domain,
-                            ipver,
-                            None,
-                        );
+                let mut failed = Vec::new();
+                for ipver in families(outcome.dns_family) {
+                    failed.push((ProbeDomain::DataUdp, ipver));
+                    failed.push((ProbeDomain::DnsUdp, ipver));
+                }
+                if matches!(data_path, Some(Err(_))) {
+                    for ipver in families(outcome.data_family) {
+                        if !failed.contains(&(ProbeDomain::DataUdp, ipver)) {
+                            failed.push((ProbeDomain::DataUdp, ipver));
+                        }
                     }
+                }
+                for (domain, ipver) in failed {
+                    self.apply_probe_result(node_id, registration.as_ref(), domain, ipver, None);
                 }
                 false
             }
             (None, Some(Ok(data_elapsed))) => {
-                for ipver in IPVERS {
+                for ipver in families(outcome.data_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),
@@ -779,7 +798,7 @@ impl AliveDialerSet {
                 true
             }
             (None, Some(Err(_))) => {
-                for ipver in IPVERS {
+                for ipver in families(outcome.data_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),

@@ -637,7 +637,7 @@ impl ControlPlaneHandle {
         // The prepared winner is bound only after every speculative loser has
         // been aborted/drained. Close the death-before-bind race again before
         // creating endpoint state or allowing the driver to send.
-        if !lease.bind_selected_node(node.id) {
+        if !lease.bind_selected_node_family(node.id, scheduler_ipver) {
             if let Some(terminal) = &native_terminal {
                 terminal.outcome(UdpTerminal::WinnerBindCancelled);
             }
