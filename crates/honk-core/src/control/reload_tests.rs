@@ -533,7 +533,9 @@ fn nested_final_only_leaf_is_health_registered_and_keeps_probe_ownership() {
             .keys()
             .copied()
             .collect::<std::collections::BTreeSet<_>>(),
-        [primary, backup, unused].into_iter().collect()
+        [primary, backup, unused, honk_config::config::DIRECT_NODE_ID,]
+            .into_iter()
+            .collect()
     );
 
     for group in &mut config.groups {
@@ -564,7 +566,9 @@ fn nested_final_only_leaf_is_health_registered_and_keeps_probe_ownership() {
                 .keys()
                 .copied()
                 .collect::<std::collections::BTreeSet<_>>(),
-            [primary, backup, unused].into_iter().collect()
+            [primary, backup, unused, honk_config::config::DIRECT_NODE_ID,]
+                .into_iter()
+                .collect()
         );
     }
 }
@@ -604,11 +608,12 @@ fn ungrouped_nodes_stay_registered_after_reload() {
     assert!(!alive.registered_nodes().contains_key(&ungrouped_id));
     assert!(alive.registered_nodes().contains_key(&grouped_id));
 
-    // Built-in nodes never register.
+    // The built-in direct node always registers (its IPv4/IPv6 support
+    // record feeds routing decisions); block never registers.
     config.ensure_builtin_nodes();
     sync_health_check_nodes(&alive, &config);
     assert!(
-        !alive
+        alive
             .registered_nodes()
             .contains_key(&honk_config::config::DIRECT_NODE_ID)
     );
@@ -687,7 +692,13 @@ async fn latency_sweep_probes_ungrouped_nodes() {
 
     let mut probed: Vec<uuid::Uuid> = calls.lock().unwrap().clone();
     probed.sort();
-    let mut expected = vec![grouped_id, ungrouped_id];
+    // The built-in direct node always registers and is swept too so its
+    // IPv4/IPv6 support record stays fresh.
+    let mut expected = vec![
+        grouped_id,
+        ungrouped_id,
+        honk_config::config::DIRECT_NODE_ID,
+    ];
     expected.sort();
     assert_eq!(probed, expected);
     assert!(

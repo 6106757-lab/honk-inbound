@@ -9,6 +9,22 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
+fn target_addrs(set: &AliveDialerSet) -> Vec<SocketAddr> {
+    set.check_targets
+        .read()
+        .first()
+        .map(|target| target.addrs.clone())
+        .unwrap_or_default()
+}
+
+fn set_target_addrs(set: &AliveDialerSet, addrs: Vec<SocketAddr>) {
+    let mut targets = set.check_targets.read().clone();
+    if let Some(target) = targets.first_mut() {
+        target.addrs = addrs;
+    }
+    *set.check_targets.write() = targets;
+}
+
 #[test]
 fn test_parse_check_literals() {
     let lits = AliveDialerSet::parse_check_literals(
@@ -102,10 +118,10 @@ async fn resolver_hook_rejection_skips_system_fallback_and_health_penalty() {
     )
     .await;
     assert_eq!(
-        set.check_url_ips.read().as_slice(),
+        target_addrs(&set).as_slice(),
         &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
     );
-    *set.check_url_ips.write() = vec!["192.0.2.1:80".parse().unwrap()];
+    set_target_addrs(&set, vec!["192.0.2.1:80".parse().unwrap()]);
     set.refresh_check_ips().await;
     // "Skips system fallback" above names the `resolve_host` layer (a
     // refused hook never falls back to bootstrap/system resolution); the
@@ -113,7 +129,7 @@ async fn resolver_hook_rejection_skips_system_fallback_and_health_penalty() {
     // literals the last-known addresses are kept (see
     // `check_url_dns_failure_keeps_last_good_addresses`).
     assert_eq!(
-        set.check_url_ips.read().as_slice(),
+        target_addrs(&set).as_slice(),
         &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
     );
 
@@ -144,7 +160,7 @@ async fn check_url_dns_failure_keeps_last_good_addresses() {
     .await;
     set.refresh_check_ips().await;
     assert_eq!(
-        set.check_url_ips.read().as_slice(),
+        target_addrs(&set).as_slice(),
         &["1.2.3.4:443".parse::<SocketAddr>().unwrap()]
     );
 
@@ -156,7 +172,7 @@ async fn check_url_dns_failure_keeps_last_good_addresses() {
     set.set_resolver(Arc::clone(&rejection));
     set.refresh_check_ips().await;
     assert_eq!(
-        set.check_url_ips.read().as_slice(),
+        target_addrs(&set).as_slice(),
         &["1.2.3.4:443".parse::<SocketAddr>().unwrap()],
         "refused refresh must keep last-good addresses"
     );
@@ -173,10 +189,10 @@ async fn check_url_dns_failure_keeps_last_good_addresses() {
         "HEAD".into(),
     )
     .await;
-    *set.check_url_ips.write() = vec!["192.0.2.1:80".parse().unwrap()];
+    set_target_addrs(&set, vec!["192.0.2.1:80".parse().unwrap()]);
     set.refresh_check_ips().await;
     assert_eq!(
-        set.check_url_ips.read().as_slice(),
+        target_addrs(&set).as_slice(),
         &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
     );
 }
@@ -203,7 +219,7 @@ async fn set_http_probe_returns_when_dns_never_resolves() {
     .await
     .expect("set_http_probe must return despite a never-resolving DNS hook");
     // No addresses resolved and no literal fallbacks in the URL.
-    assert!(set.check_url_ips.read().is_empty());
+    assert!(target_addrs(&set).is_empty());
 }
 
 #[tokio::test]
@@ -248,7 +264,7 @@ async fn health_cycle_with_unresolvable_check_url_records_nothing_and_leaves_sta
     )
     .await;
     assert!(
-        set.check_url_ips.read().is_empty(),
+        target_addrs(&set).is_empty(),
         "cold cache expected before the frozen cycle"
     );
 
@@ -1368,8 +1384,8 @@ async fn invalid_http_check_url_falls_back_before_probe_cycles() {
     )
     .await;
 
-    assert!(set.check_url.read().is_empty());
-    assert!(set.check_url_ips.read().is_empty());
+    assert!(set.check_targets.read().is_empty());
+    assert!(target_addrs(&set).is_empty());
 }
 
 #[tokio::test]
@@ -5388,7 +5404,10 @@ async fn local_refusal_on_v4_does_not_skip_v6() {
     )
     .await;
     // Both families in one check URL, so one probe round covers both.
-    *set.check_url_ips.write() = vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()];
+    set_target_addrs(
+        &set,
+        vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()],
+    );
     for _ in 0..3 {
         assert!(set.probe_node(node, Duration::from_secs(1)).await);
     }
@@ -5496,4 +5515,316 @@ async fn all_refused_custom_url_records_no_failure() {
     // failure was ever recorded for the member.
     assert!(set.is_alive_for_url("n3", url));
     assert!(!set.has_url_state("n3", url));
+}
+
+type ProbeBehavior = Box<dyn Fn(&str, SocketAddr) -> HttpProbeResult + Send + Sync>;
+type ProbeCalls = Arc<std::sync::Mutex<Vec<(Uuid, SocketAddr, String)>>>;
+
+struct TargetHttpProber {
+    calls: ProbeCalls,
+    behavior: ProbeBehavior,
+}
+
+impl TargetHttpProber {
+    fn new(
+        behavior: impl Fn(&str, SocketAddr) -> HttpProbeResult + Send + Sync + 'static,
+    ) -> (Self, ProbeCalls) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                calls: Arc::clone(&calls),
+                behavior: Box::new(behavior),
+            },
+            calls,
+        )
+    }
+}
+
+impl HttpProber for TargetHttpProber {
+    fn probe_http(
+        &self,
+        node_id: Uuid,
+        addr: SocketAddr,
+        url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((node_id, addr, url.to_string()));
+        let result = (self.behavior)(url, addr);
+        let observation = match &result {
+            HttpProbeResult::WarmSuccess(latency) => Some(HealthObservation::probe(
+                ProbeDomain::Tcp,
+                HealthMeasurement::HttpHeaders,
+                if addr.is_ipv4() {
+                    IpVersion::V4
+                } else {
+                    IpVersion::V6
+                },
+                Some(*latency),
+                SystemTime::now(),
+            )),
+            HttpProbeResult::SetupFailure(_) | HttpProbeResult::ExchangeFailure(_) => {
+                Some(HealthObservation::probe(
+                    ProbeDomain::Tcp,
+                    HealthMeasurement::HttpHeaders,
+                    if addr.is_ipv4() {
+                        IpVersion::V4
+                    } else {
+                        IpVersion::V6
+                    },
+                    None,
+                    SystemTime::now(),
+                ))
+            }
+            HttpProbeResult::LocalRefusal(_) | HttpProbeResult::Cancelled => None,
+        };
+        Box::pin(async move {
+            HttpProbeOutcome {
+                result,
+                observation,
+            }
+        })
+    }
+}
+
+fn host_addrs(entries: &[(&str, &[&str])]) -> ResolveHook {
+    let map: std::collections::HashMap<String, Vec<SocketAddr>> = entries
+        .iter()
+        .map(|(host, addrs)| {
+            (
+                host.to_string(),
+                addrs
+                    .iter()
+                    .map(|addr| SocketAddr::new(addr.parse().unwrap(), 0))
+                    .collect(),
+            )
+        })
+        .collect();
+    Arc::new(move |host, port| {
+        let addrs = map
+            .get(&host)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut addr| {
+                addr.set_port(port);
+                addr
+            })
+            .collect();
+        Box::pin(async move { Ok(addrs) })
+    })
+}
+
+/// Every configured check target is probed per address family with its own
+/// resolved address pinned; any successful target makes the family alive and
+/// the recorded latency is the lowest successful one. A target without an
+/// address in a family is skipped rather than counted as that family's failure.
+#[tokio::test]
+async fn dual_target_probe_pins_each_family_and_takes_lowest_latency() {
+    let set = AliveDialerSet::new();
+    let node = id(10);
+    set.register_node(node, "n10".into(), "127.0.0.1:1".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.enable_health_history();
+    set.set_resolver(host_addrs(&[
+        ("foreign.example", &["192.0.2.20", "2001:db8::20"]),
+        ("domestic.example", &["192.0.2.10", "2001:db8::10"]),
+    ]));
+    let (prober, calls) = TargetHttpProber::new(|url, addr| match (url, addr) {
+        ("https://foreign.example/generate_204", addr) if addr.is_ipv4() => {
+            HttpProbeResult::SetupFailure("blocked".into())
+        }
+        ("https://foreign.example/generate_204", _) => {
+            HttpProbeResult::WarmSuccess(Duration::from_millis(40))
+        }
+        ("https://domestic.example/", addr) if addr.is_ipv4() => {
+            HttpProbeResult::WarmSuccess(Duration::from_millis(80))
+        }
+        ("https://domestic.example/", _) => HttpProbeResult::WarmSuccess(Duration::from_millis(90)),
+        _ => HttpProbeResult::SetupFailure("unexpected target".into()),
+    });
+    set.set_http_probes(
+        Arc::new(prober),
+        vec![
+            "https://foreign.example/generate_204".into(),
+            "https://domestic.example/".into(),
+        ],
+        "HEAD".into(),
+    )
+    .await;
+    assert!(
+        set.probe_node(node, Duration::from_millis(200)).await,
+        "a success on any target keeps the family alive"
+    );
+    assert_eq!(
+        set.get_last_latency(node, ProbeDomain::Tcp, IpVersion::V4),
+        Some(Duration::from_millis(80)),
+        "IPv4 latency is the successful domestic target's 80ms"
+    );
+    assert_eq!(
+        set.get_last_latency(node, ProbeDomain::Tcp, IpVersion::V6),
+        Some(Duration::from_millis(40)),
+        "IPv6 latency is the minimum of 40ms and 90ms"
+    );
+    let calls = calls.lock().unwrap().clone();
+    let has = |url: &str, addr: &str| {
+        calls
+            .iter()
+            .any(|(_, seen, seen_url)| seen_url == url && *seen == addr.parse().unwrap())
+    };
+    assert!(has(
+        "https://foreign.example/generate_204",
+        "192.0.2.20:443"
+    ));
+    assert!(has(
+        "https://foreign.example/generate_204",
+        "[2001:db8::20]:443"
+    ));
+    assert!(has("https://domestic.example/", "192.0.2.10:443"));
+    assert!(has("https://domestic.example/", "[2001:db8::10]:443"));
+    // Each URL only ever saw its own host's addresses, and each family only
+    // ever received addresses of that family.
+    for (_, addr, url) in &calls {
+        let expected_host = if url.contains("foreign") {
+            "192.0.2.20"
+        } else {
+            "192.0.2.10"
+        };
+        if addr.is_ipv4() {
+            assert_eq!(addr.ip().to_string(), expected_host);
+        } else {
+            let expected_v6 = if url.contains("foreign") {
+                "2001:db8::20"
+            } else {
+                "2001:db8::10"
+            };
+            assert_eq!(addr.ip().to_string(), expected_v6);
+        }
+    }
+}
+
+#[tokio::test]
+async fn target_without_family_address_is_skipped_not_failed() {
+    let set = AliveDialerSet::new();
+    let node = id(11);
+    set.register_node(node, "n11".into(), "127.0.0.1:1".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_resolver(host_addrs(&[
+        ("foreign.example", &["192.0.2.20"]),
+        ("domestic.example", &["192.0.2.10"]),
+    ]));
+    // Neither target has an IPv6 address; both IPv4 targets fail. IPv4 dies,
+    // IPv6 receives no evidence at all (remains untouched/alive, no history).
+    let (prober, _calls) =
+        TargetHttpProber::new(|_, _| HttpProbeResult::SetupFailure("blocked".into()));
+    set.set_http_probes(
+        Arc::new(prober),
+        vec![
+            "https://foreign.example/generate_204".into(),
+            "https://domestic.example/".into(),
+        ],
+        "HEAD".into(),
+    )
+    .await;
+    for _ in 0..3 {
+        assert!(!set.probe_node(node, Duration::from_millis(200)).await);
+    }
+    assert!(!set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4));
+    assert!(
+        set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V6),
+        "a family no target can resolve is not a failure"
+    );
+    assert!(
+        set.get_probe_history(node, ProbeDomain::Tcp, IpVersion::V6)
+            .is_empty()
+    );
+}
+
+/// Direct's IPv4/IPv6 support comes from real pinned probes against every
+/// check target: foreign IPv4 fails on this network while domestic IPv4 and
+/// both IPv6 targets work.
+#[tokio::test]
+async fn direct_probe_records_both_families_from_dual_targets_without_death() {
+    let set = AliveDialerSet::new();
+    set.register_node(DIRECT_NODE_ID, "direct".into(), String::new());
+    set.enable_health_history();
+    set.set_resolver(host_addrs(&[
+        ("foreign.example", &["192.0.2.20", "2001:db8::20"]),
+        ("domestic.example", &["192.0.2.10", "2001:db8::10"]),
+    ]));
+    let (prober, _calls) = TargetHttpProber::new(|url, addr| match (url, addr.is_ipv4()) {
+        ("https://foreign.example/generate_204", true) => {
+            HttpProbeResult::SetupFailure("timeout".into())
+        }
+        ("https://foreign.example/generate_204", false) => {
+            HttpProbeResult::WarmSuccess(Duration::from_millis(30))
+        }
+        ("https://domestic.example/", true) => {
+            HttpProbeResult::WarmSuccess(Duration::from_millis(25))
+        }
+        ("https://domestic.example/", false) => {
+            HttpProbeResult::WarmSuccess(Duration::from_millis(35))
+        }
+        _ => HttpProbeResult::SetupFailure("unexpected".into()),
+    });
+    set.set_http_probes(
+        Arc::new(prober),
+        vec![
+            "https://foreign.example/generate_204".into(),
+            "https://domestic.example/".into(),
+        ],
+        "HEAD".into(),
+    )
+    .await;
+    assert!(
+        set.probe_node(DIRECT_NODE_ID, Duration::from_millis(200))
+            .await
+    );
+    assert_eq!(set.direct_family_health(IpVersion::V4), Some(true));
+    assert_eq!(set.direct_family_health(IpVersion::V6), Some(true));
+    assert_eq!(
+        set.get_last_latency(DIRECT_NODE_ID, ProbeDomain::Tcp, IpVersion::V4),
+        Some(Duration::from_millis(25))
+    );
+    assert_eq!(
+        set.get_last_latency(DIRECT_NODE_ID, ProbeDomain::Tcp, IpVersion::V6),
+        Some(Duration::from_millis(30))
+    );
+    // Never dead even when one family fails.
+    let (failing, _) = TargetHttpProber::new(|_, addr| {
+        if addr.is_ipv6() {
+            HttpProbeResult::SetupFailure("no v6".into())
+        } else {
+            HttpProbeResult::WarmSuccess(Duration::from_millis(10))
+        }
+    });
+    set.set_http_probes(
+        Arc::new(failing),
+        vec![
+            "https://foreign.example/generate_204".into(),
+            "https://domestic.example/".into(),
+        ],
+        "HEAD".into(),
+    )
+    .await;
+    for _ in 0..5 {
+        let _ = set
+            .probe_node(DIRECT_NODE_ID, Duration::from_millis(200))
+            .await;
+    }
+    assert_eq!(
+        set.direct_family_health(IpVersion::V6),
+        Some(false),
+        "latest completed V6 observation records direct IPv6 unavailable"
+    );
+    assert_eq!(set.direct_family_health(IpVersion::V4), Some(true));
+    assert!(set.is_alive_for(DIRECT_NODE_ID, ProbeDomain::Tcp, IpVersion::V6));
+    assert!(set.is_alive_for(DIRECT_NODE_ID, ProbeDomain::Tcp, IpVersion::V4));
 }

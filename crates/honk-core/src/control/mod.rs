@@ -396,6 +396,22 @@ impl ControlPlane {
         self.dns_controller.dns_service()
     }
 
+    /// Attach the initial DNS forwarder's AAAA-capability gate to the
+    /// startup router and group-manager snapshots. Reloads build their own
+    /// forwarder with the new generation's pinned snapshots already wired.
+    pub(crate) async fn wire_dns_ipv6_gate(&self) {
+        let exempt = {
+            let guard = self.config.read().await;
+            let config: &honk_config::Config = &guard;
+            crate::dns::forwarder::ipv6_gate_exempt_domains(config)
+        };
+        let router = Arc::new(self.router.read().await.clone());
+        let group_manager = self.group_manager.read().clone();
+        self.dns_controller
+            .forwarder()
+            .set_ipv6_route_gate(router, group_manager, exempt);
+    }
+
     pub(crate) fn command_sender(&self) -> mpsc::Sender<ControlCommand> {
         self.command_tx.clone()
     }
