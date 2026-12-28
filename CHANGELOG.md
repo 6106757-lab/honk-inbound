@@ -6,6 +6,20 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.5-rc.1] - 2026-12-28
+
+### Added
+
+- Health and latency checks now probe every configured `tcp_check_url` target per address family with family-pinned addresses: any target success keeps that family alive and the recorded latency is the lowest successful target's, while a target without an address in a family is skipped rather than counted as a failure. The default config adds a domestic target `https://www.qq.com/` beside `https://www.gstatic.com/generate_204`; configs with a single check URL keep working unchanged.
+- The built-in `direct` node now joins periodic, latency-sweep and manual probing through its real bypass-marked egress and records its IPv4/IPv6 support as healthy/unavailable observations, without ever being marked dead or affecting selection.
+- DNS `AAAA` answers are suppressed to NODATA when the domain's routed outbound (group/node or `direct`) has no alive IPv6 exit; config-level IPv6 restrictions (`Ipv4Only`, `PreferIpv4`, AAAA reject rules) stay authoritative and probe target hostnames stay exempt, and cached AAAA answers are re-checked against current health on every query.
+- Literal IPv6 destinations from SOCKS5, HTTP CONNECT and transparent TCP/UDP are rejected immediately with the listener's failure reply instead of hanging to timeout when the routed outbound has no usable IPv6 exit; IPv4 and domain targets are unaffected.
+
+### Fixed
+
+- A SOCKS5 UDP reply's address-family consistency check now applies only to raw anyfrom reply sockets, so IPv6 target replies reach IPv4 SOCKS5 clients and count bytes in both reply paths.
+- A SOCKS5 `UDP ASSOCIATE` control association is renewed at its hourly boundary while any live pooled UDP flow belongs to its client peers, instead of tearing down live voice-call UDP flows after one hour.
+
 ## [0.2.4] - 2026-12-28
 
 ### Added
@@ -485,7 +499,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.1...HEAD
+[0.2.5-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.4...v0.2.5-rc.1
 [0.2.4]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.3...v0.2.4
 [0.2.4-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.2...v0.2.4-rc.3
 [0.2.4-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.1...v0.2.4-rc.2
