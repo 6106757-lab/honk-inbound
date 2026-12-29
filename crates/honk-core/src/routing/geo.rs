@@ -364,6 +364,22 @@ impl GeoSourceSet {
         hash.finalize().into()
     }
 
+    /// Identity of the geoip asset state alone: the content digest when the
+    /// file is present, or its missing/unused marker. Reusable geoip
+    /// matchers are keyed by this, so a changed `geoip.dat` invalidates
+    /// every matcher built from the old bytes.
+    pub(crate) fn geoip_key(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"honk.geoip-source.v1\0");
+        update_source_fingerprint(
+            &mut hash,
+            b"geoip.dat\0",
+            &self.geoip,
+            !matches!(&self.geoip, GeoSource::Unused),
+        );
+        hash.finalize().into()
+    }
+
     /// Hashes the required geo files directly from `data_dir` without keeping
     /// their bytes, for rechecks that must see whether a file changed after
     /// the candidate was validated.
@@ -539,6 +555,8 @@ pub(crate) struct GeoAssets {
     geoip: Option<std::collections::HashMap<String, Vec<ipnet::IpNet>>>,
     /// Identity of the geosite source this index was built from.
     geosite_key: [u8; 32],
+    /// Identity of the geoip source this index was built from.
+    geoip_key: [u8; 32],
 }
 
 /// Decoded geosite category in the per-code index.
@@ -586,11 +604,16 @@ impl GeoAssets {
             geosite,
             geoip,
             geosite_key: sources.geosite_key(),
+            geoip_key: sources.geoip_key(),
         }
     }
 
     pub(crate) fn geosite_key(&self) -> [u8; 32] {
         self.geosite_key
+    }
+
+    pub(crate) fn geoip_key(&self) -> [u8; 32] {
+        self.geoip_key
     }
 
     /// Expand geosite codes into compiled domain matchers, cloned from the
@@ -1565,6 +1588,7 @@ mod scan_tests {
             geosite: None,
             geoip: Some(parse_geoip_index(&dat, &codes).unwrap()),
             geosite_key: [0; 32],
+            geoip_key: [0; 32],
         };
         tracing::subscriber::with_default(subscriber, || {
             assert_eq!(assets.geoip_nets(&["cn".into()]).len(), 1);
@@ -1759,6 +1783,7 @@ mod scan_tests {
             geosite: Some(parse_geosite_index(dat, &set).unwrap()),
             geoip: None,
             geosite_key: [0; 32],
+            geoip_key: [0; 32],
         }
     }
 
@@ -1788,6 +1813,7 @@ mod scan_tests {
             geosite: Some(parse_geosite_index(&site, &site_codes).unwrap()),
             geoip: Some(parse_geoip_index(&ip, &ip_codes).unwrap()),
             geosite_key: [0; 32],
+            geoip_key: [0; 32],
         });
 
         let output = std::fs::read_to_string(output.path()).unwrap();
@@ -1952,6 +1978,28 @@ mod scan_tests {
         let matcher = GeositeMatcher::build(&first);
         assert!(matcher.matches("www.shared.example"));
         assert!(matcher.matches("EXACT.example"));
+    }
+
+    #[test]
+    fn geoip_key_tracks_only_the_geoip_asset_state() {
+        let base = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-a".to_vec()),
+            GeoSource::present(b"geoip-a".to_vec()),
+        );
+        let geosite_changed = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-b".to_vec()),
+            GeoSource::present(b"geoip-a".to_vec()),
+        );
+        let geoip_changed = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-a".to_vec()),
+            GeoSource::present(b"geoip-b".to_vec()),
+        );
+        assert_eq!(base.geoip_key(), geosite_changed.geoip_key());
+        assert_ne!(base.geoip_key(), geoip_changed.geoip_key());
+        assert_ne!(
+            base.geoip_key(),
+            GeoSourceSet::from_sources(GeoSource::Unused, GeoSource::Unused).geoip_key()
+        );
     }
 
     #[test]
