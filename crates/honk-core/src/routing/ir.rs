@@ -6,7 +6,7 @@ use ipnet::IpNet;
 
 use super::{
     BinaryLpmTrie,
-    domain::{GeositeDomain, GeositeMatcher},
+    domain::{GeositeDomain, GeositeMatcher, GeositeMatcherRef},
 };
 
 /// One canonical condition in a compiled routing rule.
@@ -64,9 +64,12 @@ pub(crate) struct SharedMatchers {
     hasher: std::hash::RandomState,
     /// Buckets by list hash: the interned lists stay in their matchers.
     ip: std::collections::HashMap<u64, Vec<Arc<IpMatcher>>>,
-    /// Keyed by selector name, which pins content only within one build's
-    /// assets, so these are never offered across builds.
-    geosite: std::collections::HashMap<String, Arc<GeositeMatcher>>,
+    /// Keyed by the geosite source state and the normalized selector code:
+    /// the same code over the same `geosite.dat` bytes always expands to the
+    /// same matcher, while a changed asset invalidates every entry through
+    /// its source key. Entries may be offered from an earlier build so an
+    /// unchanged asset keeps its matchers across rebuilds.
+    geosite: std::collections::HashMap<([u8; 32], Arc<str>), Arc<GeositeMatcher>>,
 }
 
 impl SharedMatchers {
@@ -83,10 +86,38 @@ impl SharedMatchers {
         matcher
     }
 
-    /// One matcher per selector (a category plus its attribute filter).
-    pub(crate) fn geosite(&mut self, code: &str, domains: &[GeositeDomain]) -> Arc<GeositeMatcher> {
-        let matcher = self.geosite.entry(code.trim().to_lowercase());
-        Arc::clone(matcher.or_insert_with(|| Arc::new(GeositeMatcher::build(domains))))
+    /// One matcher per selector (a category plus its attribute filter) for
+    /// the given geosite source state.
+    pub(crate) fn geosite(
+        &mut self,
+        source_key: [u8; 32],
+        code: &str,
+        domains: &[GeositeDomain],
+    ) -> GeositeMatcherRef {
+        let code: Arc<str> = Arc::from(code.trim().to_lowercase());
+        let matcher = self
+            .geosite
+            .entry((source_key, Arc::clone(&code)))
+            .or_insert_with(|| Arc::new(GeositeMatcher::build(domains)));
+        GeositeMatcherRef {
+            code,
+            matcher: Arc::clone(matcher),
+        }
+    }
+
+    /// Offers live geosite matchers so a rebuild from the same asset bytes
+    /// reuses them instead of building a second copy.
+    pub(crate) fn offer_geosite<'a>(
+        &mut self,
+        source_key: [u8; 32],
+        matchers: impl IntoIterator<Item = (&'a str, &'a Arc<GeositeMatcher>)>,
+    ) {
+        for (code, matcher) in matchers {
+            let code: Arc<str> = Arc::from(code.trim().to_lowercase());
+            self.geosite
+                .entry((source_key, code))
+                .or_insert_with(|| Arc::clone(matcher));
+        }
     }
 
     /// DNS answer matching needs only the trie; the nets stay in this build-local registry.

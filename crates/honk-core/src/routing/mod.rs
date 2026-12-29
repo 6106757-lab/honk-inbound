@@ -16,8 +16,8 @@ mod lpm;
 
 #[cfg(feature = "native-api")]
 pub(crate) mod native;
-pub(crate) use domain::GeositeMatcher;
 use domain::{DomainMatcher, DomainRegistry};
+pub(crate) use domain::{GeositeMatcher, GeositeMatcherRef};
 #[cfg(feature = "native-api")]
 pub(crate) use geo::GeoAssetSnapshot;
 pub(crate) use geo::{GeoAssets, GeoRequirements, GeoSourceSet};
@@ -206,6 +206,8 @@ pub struct Router {
     domain_matchers: Arc<[DomainMatcher]>,
     direct_marks: Arc<[u32]>,
     policy_fingerprint: [u8; 32],
+    /// Identity of the geosite source the domain matchers were built from.
+    geosite_source_key: [u8; 32],
 }
 
 impl Router {
@@ -358,6 +360,7 @@ impl Router {
             domain_matchers: registry.matchers.into(),
             direct_marks: direct_marks.into(),
             policy_fingerprint,
+            geosite_source_key: assets.geosite_key(),
         })
     }
 
@@ -410,7 +413,23 @@ impl Router {
         self.domain_matchers
             .iter()
             .flat_map(|matcher| &matcher.geosite)
+            .map(|selector| &selector.matcher)
             .collect()
+    }
+
+    pub(crate) fn geosite_source_key(&self) -> [u8; 32] {
+        self.geosite_source_key
+    }
+
+    /// Every geosite selector matcher this router holds with its normalized
+    /// code, so a rebuild from the same asset bytes can offer them back.
+    pub(crate) fn geosite_bindings(&self) -> impl Iterator<Item = (&str, &Arc<GeositeMatcher>)> {
+        self.domain_matchers.iter().flat_map(|matcher| {
+            matcher
+                .geosite
+                .iter()
+                .map(|selector| (selector.code.as_ref(), &selector.matcher))
+        })
     }
 
     pub fn domain_predicate_count(&self) -> usize {
@@ -734,7 +753,7 @@ fn append_conditions(
         let (mut geosite_domains, mut matchers) = (Vec::new(), Vec::new());
         for code in geosites {
             let selected = assets.geosite_domains(std::slice::from_ref(code));
-            matchers.push(shared.geosite(code, &selected));
+            matchers.push(shared.geosite(assets.geosite_key(), code, &selected));
             geosite_domains.extend(selected);
         }
         let id = registry.intern(DomainMatcher::new(
