@@ -1,5 +1,5 @@
 use super::overall_dial_timeout;
-use super::routing::{RoutingDecision, build_connection_info, connection_chains};
+use super::routing::{RoutingDecision, build_routing_connection_info, connection_chains};
 use crate::control::udp_endpoint::{
     DriverReplySocket, RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal,
 };
@@ -210,9 +210,9 @@ impl ControlPlaneHandle {
         // range) bypass this table entirely. A transparent destination in
         // the active range maps back to its domain; a miss is dropped at
         // once and never handed to the datapath or dialed direct.
-        let fake_ip_domain = if !lease.is_socks5() && original_dst.port() != 53 {
+        let fake_ip_restore = if !lease.is_socks5() && original_dst.port() != 53 {
             match self.synthetic_ip_table.lookup_ip(original_dst.ip()) {
-                Some(domain) => Some(domain),
+                Some(restore) => Some(restore),
                 None if self.synthetic_ip_table.contains_ip(original_dst.ip()) => {
                     debug!(
                         "Fake-IP miss for UDP {} from {}: dropping without dialing",
@@ -232,6 +232,9 @@ impl ControlPlaneHandle {
         } else {
             None
         };
+        let fake_ip_domain = fake_ip_restore
+            .as_ref()
+            .map(|restore| restore.domain.clone());
 
         let handoff = if raw_dns_route.is_some() {
             None
@@ -345,6 +348,47 @@ impl ControlPlaneHandle {
         if socks5_used {
             observation.udp_socks_domain(quic_domain.as_deref(), handoff.as_ref());
         }
+        if domain_verification == "fake_ip" {
+            observation.fake_ip_domain(quic_domain.as_deref(), handoff.as_ref());
+        }
+
+        // A restored Fake-IP flow routes on the real DNS destination:
+        // `original_dst` stays the fake IP for the reply source and NAT
+        // identity, but the synthetic range is inside `dip(geoip: private)`
+        // and must never reach IP rule evaluation. The mapping records the
+        // real IP from the DNS answer; if it is missing (legacy entry),
+        // resolve it now and drop the flow if that fails.
+        let mut resolved_fake_target = None;
+        let fake_ip_routing_ip = if let Some(restore) = &fake_ip_restore {
+            match restore.real_ip {
+                Some(ip) => Some(ip),
+                None => match self
+                    .resolve_fake_ip_target(&restore.domain, original_dst.port(), client_addr)
+                    .await
+                {
+                    Some(target) => {
+                        resolved_fake_target = Some(target);
+                        Some(target.ip())
+                    }
+                    None => {
+                        debug!(
+                            "Fake-IP restore failed for {} ({}): no real address; dropping",
+                            original_dst, restore.domain
+                        );
+                        #[cfg(feature = "ebpf")]
+                        if let Some((verdicts, identity)) = &pending {
+                            verdicts.cancel(*identity).await?;
+                        }
+                        if let Some(terminal) = &native_terminal {
+                            terminal.outcome(UdpTerminal::FakeIpMiss);
+                        }
+                        return Ok(());
+                    }
+                },
+            }
+        } else {
+            None
+        };
 
         let route_started_at = std::time::Instant::now();
         observation.routing_started();
@@ -366,9 +410,10 @@ impl ControlPlaneHandle {
                 native_route: None,
             }
         } else {
-            let conn_info = build_connection_info(
+            let conn_info = build_routing_connection_info(
                 quic_domain.clone(),
                 original_dst,
+                fake_ip_routing_ip,
                 client_addr,
                 "udp",
                 handoff.as_ref(),
@@ -413,26 +458,29 @@ impl ControlPlaneHandle {
         // replies and the endpoint's reply socket keep `original_dst` (the
         // fake IP) as their source so the client sees the synthetic address.
         let fake_ip_flow = fake_ip_domain.is_some();
-        let dial_target = if let Some(domain) = fake_ip_domain.as_deref() {
-            match self
-                .resolve_fake_ip_target(domain, original_dst.port(), client_addr)
-                .await
-            {
+        let dial_target = if let Some(restore) = &fake_ip_restore {
+            match resolved_fake_target {
                 Some(target) => target,
-                None => {
-                    debug!(
-                        "Fake-IP restore failed for {} ({}): no real address; dropping",
-                        original_dst, domain
-                    );
-                    #[cfg(feature = "ebpf")]
-                    if let Some((verdicts, identity)) = &pending {
-                        verdicts.cancel(*identity).await?;
+                None => match self
+                    .resolve_fake_ip_target(&restore.domain, original_dst.port(), client_addr)
+                    .await
+                {
+                    Some(target) => target,
+                    None => {
+                        debug!(
+                            "Fake-IP restore failed for {} ({}): no real address; dropping",
+                            original_dst, restore.domain
+                        );
+                        #[cfg(feature = "ebpf")]
+                        if let Some((verdicts, identity)) = &pending {
+                            verdicts.cancel(*identity).await?;
+                        }
+                        if let Some(terminal) = &native_terminal {
+                            terminal.outcome(UdpTerminal::FakeIpMiss);
+                        }
+                        return Ok(());
                     }
-                    if let Some(terminal) = &native_terminal {
-                        terminal.outcome(UdpTerminal::FakeIpMiss);
-                    }
-                    return Ok(());
-                }
+                },
             }
         } else {
             original_dst
