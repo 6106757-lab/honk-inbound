@@ -792,8 +792,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     // out WAN. Everything except an explicit block is forced back to the
     // control plane, which restores the real target from the synthetic table
     // (a miss is dropped there, never dialed direct).
-    let fake_ipv4 = dst_is_fake_ipv4(pkt) && decision.outbound as u8 != OUTBOUND_BLOCK;
-    if fake_ipv4 {
+    if decision.outbound as u8 != OUTBOUND_BLOCK && dst_is_fake_ipv4(pkt) {
         decision.outbound = OUTBOUND_CONTROL_PLANE_ROUTING as u32;
         decision.must = 0;
     }
@@ -805,10 +804,10 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     // Cache mode-owned offload once per new flow. The generated decision's
     // finality is from the same policy generation as its outbound, so direct
     // safety no longer depends on a separately published global flag.
-    let offload_direct = !fake_ipv4
-        && pkt.tuples.five.dst_port != 53
+    let offload_direct = pkt.tuples.five.dst_port != 53
         && must == 0
         && outbound != OUTBOUND_BLOCK
+        && outbound != OUTBOUND_CONTROL_PLANE_ROUTING
         && ((flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_ALL != 0)
             || (flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_RULE_DIRECT != 0
                 && outbound == OUTBOUND_DIRECT
