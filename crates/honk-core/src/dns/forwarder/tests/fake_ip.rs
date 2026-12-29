@@ -164,21 +164,32 @@ async fn all_mode_rewrites_transparent_a_and_keeps_real_cache() {
     let answer_ips = outcome.answer_ips();
     assert_eq!(answer_ips.len(), 1);
     assert!(is_198_18(answer_ips[0]), "{:?}", answer_ips);
+    let mapped = table.lookup_ip(answer_ips[0]).expect("mapping restored");
+    assert_eq!(mapped.domain, "example.com");
     assert_eq!(
-        table.lookup_ip(answer_ips[0]).as_deref(),
-        Some("example.com")
+        mapped.real_ip,
+        Some(IpAddr::from([10, 0, 0, 1])),
+        "the mapping records the real upstream A address"
     );
     let recorded = extract_ips_with_ttl(outcome.rendered());
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].1, 45, "advertised TTL is dns.fake_ip_ttl");
 
-    // Second transparent query hits the cache: still the same Fake-IP.
+    // Second transparent query hits the cache: still the same Fake-IP, and
+    // the cached rewrite path keeps the real address recorded.
     let again = forwarder
         .resolve_outcome_with_context_and_profile(&query, transparent_meta(), udp_ingress())
         .await
         .expect("resolve cached");
     assert_eq!(again.answer_ips(), answer_ips);
     assert_eq!(mock.a_calls.load(Ordering::SeqCst), 1, "cache hit for A");
+    assert_eq!(
+        table
+            .lookup_ip(answer_ips[0])
+            .and_then(|found| found.real_ip),
+        Some(IpAddr::from([10, 0, 0, 1])),
+        "the cached rewrite path keeps the real address"
+    );
 
     // Turning Fake-IP off (which flushes the table) exposes the cached real
     // answer: the cache stored the upstream address, not the synthetic one.
@@ -211,7 +222,13 @@ async fn all_mode_synthesizes_a_for_aaaa_only_name() {
     assert_eq!(outcome.response_class(), ResponseClass::Positive);
     let fake = outcome.answer_ips()[0];
     assert!(is_198_18(fake));
-    assert_eq!(table.lookup_ip(fake).as_deref(), Some("example.com"));
+    let mapped = table.lookup_ip(fake).expect("mapping synthesized");
+    assert_eq!(mapped.domain, "example.com");
+    assert_eq!(
+        mapped.real_ip,
+        Some(IpAddr::from(TEST_V6)),
+        "an AAAA-only name records its real IPv6 target"
+    );
     assert_eq!(
         extract_ips_with_ttl(outcome.rendered())[0].1,
         45,
@@ -317,7 +334,9 @@ async fn ipv6_mode_requires_aaaa_and_live_ipv6_exit() {
         .expect("resolve");
     let fake = outcome.answer_ips()[0];
     assert!(is_198_18(fake));
-    assert_eq!(table.lookup_ip(fake).as_deref(), Some("example.com"));
+    let mapped = table.lookup_ip(fake).expect("mapping synthesized");
+    assert_eq!(mapped.domain, "example.com");
+    assert_eq!(mapped.real_ip, Some(IpAddr::from(TEST_V6)));
 
     // A name that already has a real A is left untouched in `ipv6` mode.
     let mock_a = a_upstream();

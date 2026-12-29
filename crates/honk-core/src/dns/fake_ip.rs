@@ -51,8 +51,23 @@ impl FakeIpSettings {
     }
 }
 
+/// Result of restoring a synthetic address: the bound domain plus the real
+/// address the upstream/cached DNS answer carried for it. The real address
+/// lets the control plane evaluate `dip(...)` rules against the actual
+/// destination instead of the synthetic `198.18.0.0/16` range (which falls
+/// inside `geoip: private`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeIpLookup {
+    pub domain: String,
+    pub real_ip: Option<IpAddr>,
+}
+
 struct Entry {
     domain: String,
+    /// Real address (first valid A/AAAA target) of the DNS answer that
+    /// produced or refreshed this mapping. `None` only for mappings created
+    /// without a DNS answer.
+    real_ip: Option<IpAddr>,
     /// Hard deadline: past this the mapping is evicted and its address freed.
     retain_until: Instant,
     /// LRU recency for capacity eviction.
@@ -108,7 +123,12 @@ impl Inner {
         }
     }
 
-    fn allocate_at(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
+    fn allocate_at(
+        &mut self,
+        domain: &str,
+        real_ip: Option<IpAddr>,
+        now: Instant,
+    ) -> Option<Ipv4Addr> {
         if !self.settings.mode.is_enabled() {
             return None;
         }
@@ -118,6 +138,11 @@ impl Inner {
                 && entry.retain_until > now
             {
                 entry.last_used = now;
+                // Keep the existing real address when the call has no fresh
+                // DNS answer; a cached/live answer refreshes it.
+                if real_ip.is_some() {
+                    entry.real_ip = real_ip;
+                }
                 return Some(ip);
             }
             self.remove_ip(ip);
@@ -159,6 +184,7 @@ impl Inner {
             ip,
             Entry {
                 domain: key.clone(),
+                real_ip,
                 retain_until: now + ttl + FAKE_IP_RETENTION_GRACE,
                 last_used: now,
             },
@@ -167,7 +193,7 @@ impl Inner {
         Some(ip)
     }
 
-    fn lookup_ip_at(&mut self, ip: Ipv4Addr, now: Instant) -> Option<String> {
+    fn lookup_ip_at(&mut self, ip: Ipv4Addr, now: Instant) -> Option<FakeIpLookup> {
         if !self.settings.mode.is_enabled() || !self.settings.range.contains(&ip) {
             return None;
         }
@@ -176,7 +202,10 @@ impl Inner {
             return None;
         }
         entry.last_used = now;
-        Some(entry.domain.clone())
+        Some(FakeIpLookup {
+            domain: entry.domain.clone(),
+            real_ip: entry.real_ip,
+        })
     }
 
     fn lookup_domain_at(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
@@ -258,15 +287,16 @@ impl SyntheticIpTable {
             && matches!(ip, IpAddr::V4(v4) if inner.settings.range.contains(&v4))
     }
 
-    /// Restore the domain for a synthetic address, or `None` on a miss.
-    pub fn lookup_ip(&self, ip: IpAddr) -> Option<String> {
+    /// Restore the domain and recorded real address for a synthetic address,
+    /// or `None` on a miss.
+    pub fn lookup_ip(&self, ip: IpAddr) -> Option<FakeIpLookup> {
         let IpAddr::V4(v4) = ip else {
             return None;
         };
         self.lookup_ip_at(v4, Instant::now())
     }
 
-    pub fn lookup_ip_at(&self, ip: Ipv4Addr, now: Instant) -> Option<String> {
+    pub fn lookup_ip_at(&self, ip: Ipv4Addr, now: Instant) -> Option<FakeIpLookup> {
         self.inner.lock().lookup_ip_at(ip, now)
     }
 
@@ -275,13 +305,29 @@ impl SyntheticIpTable {
         self.inner.lock().lookup_domain_at(domain, Instant::now())
     }
 
-    /// Allocate (or reuse) the synthetic address for `domain`.
+    /// Allocate (or reuse) the synthetic address for `domain` without a DNS
+    /// answer. An existing mapping keeps its recorded real address.
     pub fn allocate(&self, domain: &str) -> Option<Ipv4Addr> {
         self.allocate_at(domain, Instant::now())
     }
 
     pub fn allocate_at(&self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
-        self.inner.lock().allocate_at(domain, now)
+        self.allocate_with_real_ip_at(domain, None, now)
+    }
+
+    /// Allocate (or reuse) the synthetic address for `domain` and record the
+    /// real address from the DNS answer (first A or AAAA target).
+    pub fn allocate_with_real_ip(&self, domain: &str, real_ip: Option<IpAddr>) -> Option<Ipv4Addr> {
+        self.allocate_with_real_ip_at(domain, real_ip, Instant::now())
+    }
+
+    pub fn allocate_with_real_ip_at(
+        &self,
+        domain: &str,
+        real_ip: Option<IpAddr>,
+        now: Instant,
+    ) -> Option<Ipv4Addr> {
+        self.inner.lock().allocate_at(domain, real_ip, now)
     }
 
     /// Drop every mapping (Clash API `/cache/fakeip/flush`).
@@ -357,7 +403,13 @@ mod tests {
         for domain in ["a.example", "b.example", "c.example"] {
             let ip = table.allocate(domain).expect("address");
             assert!(ip.octets()[0] == 198 && ip.octets()[1] == 18, "{ip}");
-            assert_eq!(table.lookup_ip(IpAddr::V4(ip)).as_deref(), Some(domain));
+            assert_eq!(
+                table
+                    .lookup_ip(IpAddr::V4(ip))
+                    .map(|found| found.domain)
+                    .as_deref(),
+                Some(domain)
+            );
         }
         assert!(!table.contains_ip("198.19.0.1".parse().unwrap()));
         assert_eq!(table.lookup_ip("198.19.0.1".parse().unwrap()), None);
@@ -385,6 +437,7 @@ mod tests {
         assert_eq!(
             table
                 .lookup_ip_at(ip, now + Duration::from_secs(120))
+                .map(|found| found.domain)
                 .as_deref(),
             Some("v6.example")
         );
@@ -392,6 +445,7 @@ mod tests {
         assert_eq!(
             table
                 .lookup_ip_at(ip, now + Duration::from_secs(60 + 300))
+                .map(|found| found.domain)
                 .as_deref(),
             None
         );
@@ -399,7 +453,10 @@ mod tests {
         let later = now + Duration::from_secs(60 + 301);
         let reallocated = table.allocate_at("v6.example", later).unwrap();
         assert_eq!(
-            table.lookup_ip_at(reallocated, later).as_deref(),
+            table
+                .lookup_ip_at(reallocated, later)
+                .map(|found| found.domain)
+                .as_deref(),
             Some("v6.example")
         );
     }
@@ -443,7 +500,10 @@ mod tests {
         };
         assert!(!table.reconfigure(&same_cfg));
         assert_eq!(
-            table.lookup_ip(IpAddr::V4(ip)).as_deref(),
+            table
+                .lookup_ip(IpAddr::V4(ip))
+                .map(|found| found.domain)
+                .as_deref(),
             Some("a.example")
         );
 
@@ -481,5 +541,61 @@ mod tests {
         table.flush();
         assert!(table.is_empty());
         assert_eq!(table.lookup_ip(IpAddr::V4(ip)), None);
+    }
+
+    #[test]
+    fn lookup_returns_the_real_ip_recorded_for_the_mapping() {
+        let table = SyntheticIpTable::new(settings(FakeIpMode::All, "198.18.0.0/16", 60));
+        let now = Instant::now();
+        let v4: IpAddr = "93.184.216.34".parse().unwrap();
+        let ip = table
+            .allocate_with_real_ip_at("example.com", Some(v4), now)
+            .unwrap();
+        assert_eq!(
+            table.lookup_ip_at(ip, now),
+            Some(FakeIpLookup {
+                domain: "example.com".into(),
+                real_ip: Some(v4),
+            })
+        );
+
+        // A later DNS answer (cache hit / refresh) updates the real address
+        // while keeping the same synthetic address.
+        let v4_next: IpAddr = "93.184.216.35".parse().unwrap();
+        let again = table
+            .allocate_with_real_ip_at("example.com", Some(v4_next), now)
+            .unwrap();
+        assert_eq!(again, ip);
+        assert_eq!(
+            table.lookup_ip_at(ip, now).and_then(|found| found.real_ip),
+            Some(v4_next)
+        );
+
+        // Pure IPv6 targets keep their real AAAA address.
+        let v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        let v6_ip = table
+            .allocate_with_real_ip_at("example.com", Some(v6), now)
+            .unwrap();
+        assert_eq!(v6_ip, ip);
+        assert_eq!(
+            table.lookup_ip_at(ip, now).and_then(|found| found.real_ip),
+            Some(v6)
+        );
+
+        // Allocating without a DNS answer keeps the recorded real address;
+        // a fresh mapping without one reports `None`.
+        let _ = table.allocate_at("example.com", now).unwrap();
+        assert_eq!(
+            table.lookup_ip_at(ip, now).and_then(|found| found.real_ip),
+            Some(v6)
+        );
+        let plain = table.allocate_at("plain.example", now).unwrap();
+        assert_eq!(
+            table.lookup_ip_at(plain, now),
+            Some(FakeIpLookup {
+                domain: "plain.example".into(),
+                real_ip: None,
+            })
+        );
     }
 }

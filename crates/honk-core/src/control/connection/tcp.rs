@@ -1,6 +1,6 @@
 use super::handoff::RetireAck;
 use super::overall_dial_timeout;
-use super::routing::{build_connection_info, connection_chains};
+use super::routing::{build_routing_connection_info, connection_chains};
 use crate::control::*;
 use crate::group::{SelectionNetwork, SelectionPlanMode};
 
@@ -171,9 +171,9 @@ impl ControlPlaneHandle {
                 // Three-state Fake-IP restore, transparent TPROXY entry only:
                 // a destination inside the active synthetic range maps back to
                 // its domain; a miss is closed at once and never dialed direct.
-                let fake_ip_domain = if original_dst.port() != 53 {
+                let fake_ip_restore = if original_dst.port() != 53 {
                     match self.synthetic_ip_table.lookup_ip(original_dst.ip()) {
-                        Some(domain) => Some(domain),
+                        Some(restore) => Some(restore),
                         None if self.synthetic_ip_table.contains_ip(original_dst.ip()) => {
                             debug!(
                                 "Fake-IP miss for TCP {} from {}: closing without dialing",
@@ -194,6 +194,9 @@ impl ControlPlaneHandle {
                 } else {
                     None
                 };
+                let fake_ip_domain = fake_ip_restore
+                    .as_ref()
+                    .map(|restore| restore.domain.clone());
 
                 let pinned_dns_route = if original_dst.port() == 53 {
                     let handoff = handoff.as_ref().ok_or_else(|| {
@@ -312,6 +315,9 @@ impl ControlPlaneHandle {
                         )
                         .await
                     };
+                if domain_verification == "fake_ip" {
+                    observation.fake_ip_domain(domain.as_deref(), handoff.as_ref());
+                }
 
                 if !skip_sniff && let Some(ref ho) = handoff {
                     let cache_key = (original_dst, ho.outbound);
@@ -323,9 +329,46 @@ impl ControlPlaneHandle {
                     }
                 }
 
-                let conn_info = build_connection_info(
+                // A restored Fake-IP flow routes on the real DNS destination:
+                // `original_dst` stays the fake IP for the reply source, NAT
+                // identity and connection id, but the synthetic range is inside
+                // `dip(geoip: private)` and must never reach IP rule evaluation.
+                // The mapping records the real IP from the DNS answer; if it is
+                // missing (legacy entry), resolve it now and close the flow if
+                // that fails.
+                let mut resolved_fake_target = None;
+                let fake_ip_routing_ip = if let Some(restore) = &fake_ip_restore {
+                    match restore.real_ip {
+                        Some(ip) => Some(ip),
+                        None => match self
+                            .resolve_fake_ip_target(
+                                &restore.domain,
+                                original_dst.port(),
+                                client_addr,
+                            )
+                            .await
+                        {
+                            Some(target) => {
+                                resolved_fake_target = Some(target);
+                                Some(target.ip())
+                            }
+                            None => {
+                                debug!(
+                                    "Fake-IP restore failed for {} ({}): no real address; closing",
+                                    original_dst, restore.domain
+                                );
+                                return Ok(());
+                            }
+                        },
+                    }
+                } else {
+                    None
+                };
+
+                let conn_info = build_routing_connection_info(
                     domain.clone(),
                     original_dst,
+                    fake_ip_routing_ip,
                     client_addr,
                     "tcp",
                     handoff.as_ref(),
@@ -377,19 +420,26 @@ impl ControlPlaneHandle {
                 // domain (IPv6-only domains on an IPv4 client included); the
                 // reply path keeps `original_dst` (the fake IP) as the source.
                 let fake_ip_flow = fake_ip_domain.is_some();
-                let dial_target = if let Some(domain) = fake_ip_domain.as_deref() {
-                    match self
-                        .resolve_fake_ip_target(domain, original_dst.port(), client_addr)
-                        .await
-                    {
+                let dial_target = if let Some(restore) = &fake_ip_restore {
+                    match resolved_fake_target {
                         Some(target) => target,
-                        None => {
-                            debug!(
-                                "Fake-IP restore failed for {} ({}): no real address; closing",
-                                original_dst, domain
-                            );
-                            return Ok(());
-                        }
+                        None => match self
+                            .resolve_fake_ip_target(
+                                &restore.domain,
+                                original_dst.port(),
+                                client_addr,
+                            )
+                            .await
+                        {
+                            Some(target) => target,
+                            None => {
+                                debug!(
+                                    "Fake-IP restore failed for {} ({}): no real address; closing",
+                                    original_dst, restore.domain
+                                );
+                                return Ok(());
+                            }
+                        },
                     }
                 } else {
                     original_dst

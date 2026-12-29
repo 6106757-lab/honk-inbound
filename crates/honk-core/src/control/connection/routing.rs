@@ -66,6 +66,31 @@ pub(super) fn build_connection_info(
     }
 }
 
+/// Build the routing view of a transparent connection.
+///
+/// A restored Fake-IP flow keeps the synthetic `original_dst` as its reply
+/// source, NAT identity and connection id, but rule evaluation must see the
+/// real destination: the synthetic range (`198.18.0.0/16`, inside
+/// `dip(geoip: private)`) would otherwise match IP rules and escape (for
+/// example to `direct`). `restored_real_ip` is `Some` for a Fake-IP flow and
+/// replaces `dst_ip`; callers resolve or reject a Fake-IP flow whose real
+/// address is unknown before routing, so the synthetic address never reaches
+/// the router.
+pub(super) fn build_routing_connection_info(
+    domain: Option<String>,
+    original_dst: std::net::SocketAddr,
+    restored_real_ip: Option<std::net::IpAddr>,
+    client_addr: std::net::SocketAddr,
+    protocol: &'static str,
+    handoff: Option<&HandoffResult>,
+) -> ConnectionInfo {
+    let mut info = build_connection_info(domain, original_dst, client_addr, protocol, handoff);
+    if let Some(real_ip) = restored_real_ip {
+        info.dst_ip = real_ip;
+    }
+    info
+}
+
 impl ControlPlaneHandle {
     /// Verify that a sniffed domain actually resolves to the given IP address.
     ///
@@ -535,5 +560,122 @@ mod fake_ip_routing_tests {
         assert_eq!(forced.outbound, "fakegroup");
         let ordinary = prepare(&handle, &info, false).await;
         assert_eq!(ordinary.outbound, "direct");
+    }
+
+    /// Restoring a Fake-IP destination must route on the real DNS address:
+    /// the synthetic 198.18.0.0/16 range is inside `geoip: private`, so using
+    /// the fake address as `dst_ip` made rule 0 match and escape to direct.
+    #[tokio::test]
+    async fn fake_ip_routes_on_real_dst_ip_not_synthetic_range() {
+        use crate::dns::fake_ip::{FakeIpSettings, SyntheticIpTable};
+        use honk_config::dns::FakeIpMode;
+
+        let mut config = Config::default();
+        config.ensure_builtin_nodes();
+        let node = Node::from_share_link("socks5://127.0.0.1:9").unwrap();
+        let node_id = node.id;
+        config.nodes.push(node);
+        config.groups.push(honk_config::group::Group {
+            name: "fakegroup".into(),
+            nodes: vec![node_id],
+            ..Default::default()
+        });
+        config
+            .routing
+            .rules
+            .push(honk_config::routing::RoutingRule {
+                name: "private-direct".into(),
+                condition: honk_config::routing::RoutingCondition {
+                    geo_ip: vec!["private".into()],
+                    ..Default::default()
+                },
+                outbound: honk_config::routing::RoutingOutbound::Simple("direct".into()),
+                priority: 0,
+                must: true,
+                mark: 0,
+            });
+        config
+            .routing
+            .rules
+            .push(honk_config::routing::RoutingRule {
+                name: "example-proxy".into(),
+                condition: honk_config::routing::RoutingCondition {
+                    domain_suffix: vec!["example.com".into()],
+                    ..Default::default()
+                },
+                outbound: honk_config::routing::RoutingOutbound::Simple("fakegroup".into()),
+                priority: 1,
+                must: false,
+                mark: 0,
+            });
+        let router = Router::new(&config.routing.rules, "direct").unwrap();
+        let plane = crate::control::ControlPlane::new(
+            config,
+            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+            router,
+            Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
+            DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+            test_dns_forwarder(),
+        )
+        .unwrap();
+        let handle = plane.spawn_handle();
+        let table = SyntheticIpTable::new(FakeIpSettings {
+            mode: FakeIpMode::All,
+            range: "198.18.0.0/16".parse().unwrap(),
+            ttl: 60,
+        });
+        let public_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+        let fake = table
+            .allocate_with_real_ip("example.com", Some(public_ip))
+            .unwrap();
+        assert!(table.contains_ip(fake.into()));
+        let client: std::net::SocketAddr = "192.168.1.10:12345".parse().unwrap();
+        let restored = table.lookup_ip(fake.into()).expect("mapping restored");
+
+        // The old view routed on the synthetic address and escaped to direct.
+        let synthetic = build_connection_info(
+            Some(restored.domain.clone()),
+            std::net::SocketAddr::new(fake.into(), 443),
+            client,
+            "tcp",
+            None,
+        );
+        let escaped = prepare(&handle, &synthetic, true).await;
+        assert_eq!(escaped.outbound, "direct");
+        assert!(escaped.must);
+
+        // With the restored real IP as dst_ip, rule 0 no longer matches and
+        // the domain rule takes the flow to the Proxy group.
+        let routed = build_routing_connection_info(
+            Some(restored.domain.clone()),
+            std::net::SocketAddr::new(fake.into(), 443),
+            restored.real_ip,
+            client,
+            "tcp",
+            None,
+        );
+        assert_eq!(routed.dst_ip, public_ip);
+        let decision = prepare(&handle, &routed, true).await;
+        assert_eq!(decision.outbound, "fakegroup");
+        assert!(!decision.must);
+
+        // A real internal destination restored from Fake-IP still hits
+        // `dip(geoip: private) -> direct`.
+        let internal_ip: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        let nas_fake = table
+            .allocate_with_real_ip("nas.local", Some(internal_ip))
+            .unwrap();
+        let nas = table.lookup_ip(nas_fake.into()).expect("mapping restored");
+        let nas_info = build_routing_connection_info(
+            Some(nas.domain),
+            std::net::SocketAddr::new(nas_fake.into(), 80),
+            nas.real_ip,
+            client,
+            "tcp",
+            None,
+        );
+        let nas_decision = prepare(&handle, &nas_info, true).await;
+        assert_eq!(nas_decision.outbound, "direct");
+        assert!(nas_decision.must);
     }
 }

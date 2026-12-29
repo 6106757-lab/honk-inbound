@@ -640,6 +640,7 @@ mod fake_ip_gate {
     use super::response::{make_address_response, response_has_family_ips};
     use super::{
         DnsForwardError, DnsForwarder, ResolveMode, ResolveOptions, answer_has_family_address,
+        extract_answer_ips,
     };
     use crate::dns::engine::PreparedQuery;
     use crate::dns::query::DnsRequestMeta;
@@ -681,26 +682,21 @@ mod fake_ip_gate {
         /// Issue the `AAAA` sibling through the normal pipeline with Fake-IP
         /// disabled. Policy (request reject, `ipv4_only`, `prefer_ipv4`) and
         /// the IPv6 exit gate all apply, so a suppressed or rejected AAAA
-        /// never yields a synthetic address.
-        async fn fake_ip_aaaa_exists(
+        /// never yields a synthetic address. Returns the first usable IPv6
+        /// address so the mapping can record the real target.
+        async fn fake_ip_aaaa_address(
             &self,
             raw_query: &[u8],
             prepared: &PreparedQuery,
             metadata: DnsRequestMeta,
             mode: ResolveMode,
             options: &ResolveOptions,
-        ) -> bool {
+        ) -> Option<IpAddr> {
             let query = prepared.query();
-            let Some(offsets) = query.question_offsets() else {
-                return false;
-            };
-            let Some(qtype_start) = offsets.end().checked_sub(4) else {
-                return false;
-            };
+            let offsets = query.question_offsets()?;
+            let qtype_start = offsets.end().checked_sub(4)?;
             let mut sibling_query = raw_query.to_vec();
-            let Some(field) = sibling_query.get_mut(qtype_start..qtype_start + 2) else {
-                return false;
-            };
+            let field = sibling_query.get_mut(qtype_start..qtype_start + 2)?;
             field.copy_from_slice(&28u16.to_be_bytes());
             let sibling_options = options.sibling();
             let sibling = Box::pin(self.resolve_inner(
@@ -715,8 +711,10 @@ mod fake_ip_gate {
             let sibling =
                 crate::observe::flows::dns::scope_purpose("fake_ip_family_probe", sibling);
             match sibling.await {
-                Ok(outcome) => response_has_family_ips(outcome.rendered(), 28),
-                Err(_) => false,
+                Ok(outcome) => extract_answer_ips(outcome.rendered())
+                    .into_iter()
+                    .find(|ip| ip.is_ipv6()),
+                Err(_) => None,
             }
         }
 
@@ -754,14 +752,17 @@ mod fake_ip_gate {
                 if fake_mode != FakeIpMode::All {
                     return Ok(None);
                 }
-                let Some(fake) = self.fake_ip_table.allocate(&domain) else {
+                let real_ip = extract_answer_ips(response)
+                    .into_iter()
+                    .find(|ip| ip.is_ipv4());
+                let Some(fake) = self.fake_ip_table.allocate_with_real_ip(&domain, real_ip) else {
                     return Ok(None);
                 };
                 let mut rewritten = response.to_vec();
                 if !rewrite_a_records(&mut rewritten, fake, ttl) {
                     return Ok(None);
                 }
-                tracing::debug!(%domain, %fake, "DNS Fake-IP: rewrote A answer");
+                tracing::debug!(%domain, %fake, ?real_ip, "DNS Fake-IP: rewrote A answer");
                 return Ok(Some(rewritten));
             }
             // No A record: synthesize only when the name really has usable
@@ -769,16 +770,19 @@ mod fake_ip_gate {
             if fake_mode == FakeIpMode::Ipv6 && !self.fake_ipv6_exit_alive(&domain) {
                 return Ok(None);
             }
-            if !self
-                .fake_ip_aaaa_exists(raw_query, prepared, metadata, mode, options)
+            let Some(real_ip) = self
+                .fake_ip_aaaa_address(raw_query, prepared, metadata, mode, options)
                 .await
-            {
-                return Ok(None);
-            }
-            let Some(fake) = self.fake_ip_table.allocate(&domain) else {
+            else {
                 return Ok(None);
             };
-            tracing::debug!(%domain, %fake, "DNS Fake-IP: synthesized A answer for AAAA-only name");
+            let Some(fake) = self
+                .fake_ip_table
+                .allocate_with_real_ip(&domain, Some(real_ip))
+            else {
+                return Ok(None);
+            };
+            tracing::debug!(%domain, %fake, %real_ip, "DNS Fake-IP: synthesized A answer for AAAA-only name");
             Ok(Some(make_address_response(
                 raw_query,
                 prepared.query(),
@@ -810,7 +814,12 @@ mod fake_ip_gate {
             if !answer_has_family_address(1, &response) {
                 return response;
             }
-            let Some(fake) = self.fake_ip_table.allocate(domain) else {
+            // The cached answer carries the real upstream address; refresh the
+            // mapping's recorded real IP from it.
+            let real_ip = extract_answer_ips(&response)
+                .into_iter()
+                .find(|ip| ip.is_ipv4());
+            let Some(fake) = self.fake_ip_table.allocate_with_real_ip(domain, real_ip) else {
                 return response;
             };
             let mut rewritten = response.to_vec();
