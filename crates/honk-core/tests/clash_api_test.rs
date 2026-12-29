@@ -1789,8 +1789,10 @@ async fn test_cache_flush_endpoints() {
 
     // The Fake-IP flush drops every in-memory synthetic mapping (and leaves
     // the persisted Clash mode alone).
-    let mut fake_cfg = DnsConfig::default();
-    fake_cfg.fake_ip = honk_config::dns::FakeIpMode::All;
+    let fake_cfg = DnsConfig {
+        fake_ip: honk_config::dns::FakeIpMode::All,
+        ..Default::default()
+    };
     assert!(app.state.synthetic_ip_table.reconfigure(&fake_cfg));
     let fake = app
         .state
@@ -1808,8 +1810,11 @@ async fn test_cache_flush_endpoints() {
         None,
         "flush clears the synthetic table"
     );
-    fake_cfg.fake_ip = honk_config::dns::FakeIpMode::Off;
-    app.state.synthetic_ip_table.reconfigure(&fake_cfg);
+    let off_cfg = DnsConfig {
+        fake_ip: honk_config::dns::FakeIpMode::Off,
+        ..Default::default()
+    };
+    app.state.synthetic_ip_table.reconfigure(&off_cfg);
     assert_eq!(db.load_clash_global().as_deref(), Some("node-a"));
 
     // DNS cache flush clears both the in-memory cache and persisted answers.

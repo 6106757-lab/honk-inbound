@@ -86,10 +86,10 @@ impl Inner {
     }
 
     fn remove_ip(&mut self, ip: Ipv4Addr) {
-        if let Some(entry) = self.entries.remove(&ip) {
-            if self.by_domain.get(&entry.domain) == Some(&ip) {
-                self.by_domain.remove(&entry.domain);
-            }
+        if let Some(entry) = self.entries.remove(&ip)
+            && self.by_domain.get(&entry.domain) == Some(&ip)
+        {
+            self.by_domain.remove(&entry.domain);
         }
     }
 
@@ -435,26 +435,37 @@ mod tests {
 
         // Unchanged config does not flush.
         let same = settings(FakeIpMode::Ipv6, "198.18.0.0/16", 60);
-        let mut cfg = DnsConfig::default();
-        cfg.fake_ip = same.mode;
-        cfg.fake_ip_range = same.range.to_string();
-        cfg.fake_ip_ttl = same.ttl;
-        assert!(!table.reconfigure(&cfg));
+        let same_cfg = DnsConfig {
+            fake_ip: same.mode,
+            fake_ip_range: same.range.to_string(),
+            fake_ip_ttl: same.ttl,
+            ..Default::default()
+        };
+        assert!(!table.reconfigure(&same_cfg));
         assert_eq!(
             table.lookup_ip(IpAddr::V4(ip)).as_deref(),
             Some("a.example")
         );
 
         // Mode change flushes and retunes the datapath range.
-        cfg.fake_ip = FakeIpMode::Off;
-        assert!(table.reconfigure(&cfg));
+        let off_cfg = DnsConfig {
+            fake_ip: FakeIpMode::Off,
+            fake_ip_range: same.range.to_string(),
+            fake_ip_ttl: same.ttl,
+            ..Default::default()
+        };
+        assert!(table.reconfigure(&off_cfg));
         assert!(table.is_empty());
         assert_eq!(table.ebpf_range(), (0, 0));
         assert_eq!(table.lookup_ip(IpAddr::V4(ip)), None);
 
-        cfg.fake_ip = FakeIpMode::All;
-        cfg.fake_ip_range = "198.20.0.0/16".into();
-        assert!(table.reconfigure(&cfg));
+        let changed_cfg = DnsConfig {
+            fake_ip: FakeIpMode::All,
+            fake_ip_range: "198.20.0.0/16".into(),
+            fake_ip_ttl: same.ttl,
+            ..Default::default()
+        };
+        assert!(table.reconfigure(&changed_cfg));
         assert_eq!(
             table.ebpf_range(),
             (u32::from_be_bytes([198, 20, 0, 0]), 16)
