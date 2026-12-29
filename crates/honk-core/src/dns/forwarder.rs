@@ -657,9 +657,7 @@ mod fake_ip_gate {
             if options.node_host || !options.enable_fake_ip {
                 return None;
             }
-            if metadata.original_dst().is_none() {
-                return None;
-            }
+            metadata.original_dst()?;
             let settings = self.fake_ip_table.settings();
             settings
                 .mode

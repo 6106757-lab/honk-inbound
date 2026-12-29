@@ -182,8 +182,10 @@ async fn all_mode_rewrites_transparent_a_and_keeps_real_cache() {
 
     // Turning Fake-IP off (which flushes the table) exposes the cached real
     // answer: the cache stored the upstream address, not the synthetic one.
-    let mut off = DnsConfig::default();
-    off.fake_ip = FakeIpMode::Off;
+    let off = DnsConfig {
+        fake_ip: FakeIpMode::Off,
+        ..Default::default()
+    };
     assert!(table.reconfigure(&off));
     let real = forwarder
         .resolve_outcome_with_context_and_profile(&query, transparent_meta(), udp_ingress())
@@ -392,7 +394,9 @@ async fn all_mode_never_rewrites_aaaa_answers() {
 
 #[allow(dead_code)]
 fn _assert_config_shape() {
-    let mut cfg = DnsConfig::default();
-    cfg.fake_ip = FakeIpMode::Off;
+    let cfg = DnsConfig {
+        fake_ip: FakeIpMode::Off,
+        ..Default::default()
+    };
     assert_eq!(cfg.fake_ip_range, "198.18.0.0/16");
 }
