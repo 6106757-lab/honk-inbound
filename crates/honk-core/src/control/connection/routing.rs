@@ -199,12 +199,38 @@ impl ControlPlaneHandle {
                 .unwrap_or(true)
     }
 
+    /// Resolve the real destination of a Fake-IP domain for a direct dial.
+    /// Uses the ordinary resolver (the DNS cache keeps real addresses and
+    /// strategy + `ipv6_gate` were already applied), preferring IPv4.
+    pub(super) async fn resolve_fake_ip_target(
+        &self,
+        domain: &str,
+        port: u16,
+        client_addr: std::net::SocketAddr,
+    ) -> Option<std::net::SocketAddr> {
+        let resolved = self
+            .dns_resolver
+            .resolve_for_source(domain, client_addr)
+            .await
+            .ok()?;
+        let ip = resolved
+            .ipv4
+            .first()
+            .or_else(|| resolved.ipv6.first())
+            .copied()?;
+        Some(std::net::SocketAddr::new(ip, port))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare_routing(
         &self,
         dial_mode: DialMode,
         conn_info: &ConnectionInfo,
         domain_verified: bool,
         handoff: Option<&HandoffResult>,
+        // A restored Fake-IP destination: routing is always domain-based,
+        // independent of `dial_mode` and of any kernel handoff.
+        force_domain: bool,
         #[cfg(feature = "native-api")] record_route: bool,
     ) -> RoutingDecision {
         let reroute_by_sniffed_domain = Self::should_reroute_sniffed_domain(
@@ -214,6 +240,7 @@ impl ControlPlaneHandle {
             handoff,
         );
         if let Some(handoff) = handoff
+            && !force_domain
             && handoff.outbound != OutboundIndex::ControlPlaneRouting as u8
             && !reroute_by_sniffed_domain
             && !self.connection_tracker.needs_rule_details()
@@ -228,13 +255,15 @@ impl ControlPlaneHandle {
                 native_route: record_route.then(super::observation::RouteObservation::kernel),
             };
         }
-        let route_with_domain = Self::should_route_with_sniffed_domain(
-            dial_mode,
-            conn_info.domain.as_deref(),
-            domain_verified,
-        ) && (handoff.is_none()
-            || handoff.is_some_and(|ho| ho.outbound == OutboundIndex::ControlPlaneRouting as u8)
-            || reroute_by_sniffed_domain);
+        let route_with_domain = force_domain
+            || (Self::should_route_with_sniffed_domain(
+                dial_mode,
+                conn_info.domain.as_deref(),
+                domain_verified,
+            ) && (handoff.is_none()
+                || handoff
+                    .is_some_and(|ho| ho.outbound == OutboundIndex::ControlPlaneRouting as u8)
+                || reroute_by_sniffed_domain));
         let mut routing_conn_info = conn_info.clone();
         if !route_with_domain {
             routing_conn_info.domain = None;
@@ -291,6 +320,7 @@ impl ControlPlaneHandle {
             )
         };
         let (outbound, must, mark) = match handoff {
+            Some(_) if force_domain => (userspace_outbound, userspace_must, userspace_mark),
             Some(ho) => {
                 debug!(
                     outbound = ho.outbound,
@@ -422,12 +452,88 @@ mod native_tests {
         let _router = handle.router.write().await;
         let decision = tokio::time::timeout(
             Duration::from_millis(100),
-            handle.prepare_routing(DialMode::Ip, &info, false, Some(&handoff), false),
+            handle.prepare_routing(DialMode::Ip, &info, false, Some(&handoff), false, false),
         )
         .await
         .expect("native observation must not repeat routing");
         assert_eq!(decision.outbound, "direct");
         assert!(decision.matched_rule.is_none());
         handle.connection_tracker.disable_native();
+    }
+}
+
+#[cfg(test)]
+mod fake_ip_routing_tests {
+    use super::*;
+    use crate::control::tests::support::test_dns_forwarder;
+
+    async fn prepare(
+        handle: &ControlPlaneHandle,
+        info: &ConnectionInfo,
+        force_domain: bool,
+    ) -> RoutingDecision {
+        handle
+            .prepare_routing(
+                DialMode::Ip,
+                info,
+                true,
+                None,
+                force_domain,
+                #[cfg(feature = "native-api")]
+                false,
+            )
+            .await
+    }
+
+    /// A restored Fake-IP destination routes by its domain even in `dial_mode:
+    /// ip`, while an ordinary `ip`-mode flow keeps ignoring the sniffed domain.
+    #[tokio::test]
+    async fn fake_ip_force_domain_routes_by_domain_in_ip_mode() {
+        let mut config = Config::default();
+        config.ensure_builtin_nodes();
+        let node = Node::from_share_link("socks5://127.0.0.1:9").unwrap();
+        let node_id = node.id;
+        config.nodes.push(node);
+        config.groups.push(honk_config::group::Group {
+            name: "fakegroup".into(),
+            nodes: vec![node_id],
+            ..Default::default()
+        });
+        config
+            .routing
+            .rules
+            .push(honk_config::routing::RoutingRule {
+                name: "fake-domain".into(),
+                condition: honk_config::routing::RoutingCondition {
+                    domain_suffix: vec!["example.com".into()],
+                    ..Default::default()
+                },
+                outbound: honk_config::routing::RoutingOutbound::Simple("fakegroup".into()),
+                priority: 0,
+                must: false,
+                mark: 0,
+            });
+        let router = Router::new(&config.routing.rules, "direct").unwrap();
+        let plane = crate::control::ControlPlane::new(
+            config,
+            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+            router,
+            Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
+            DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+            test_dns_forwarder(),
+        )
+        .unwrap();
+        let handle = plane.spawn_handle();
+        let info = build_connection_info(
+            Some("api.example.com".into()),
+            "198.18.0.5:443".parse().unwrap(),
+            "192.168.1.10:12345".parse().unwrap(),
+            "tcp",
+            None,
+        );
+        let forced = prepare(&handle, &info, true).await;
+        assert_eq!(forced.outbound, "fakegroup");
+        let ordinary = prepare(&handle, &info, false).await;
+        assert_eq!(ordinary.outbound, "direct");
     }
 }

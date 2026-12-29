@@ -797,6 +797,14 @@ impl ControlPlane {
                 publication.commit();
                 *router_guard = new_router;
                 crate::ebpf::record_pname_routing(&router_guard, &**ebpf, &self.degradations);
+                // Fake-IP settings live on the shared table: apply the committed
+                // mode/range/TTL and republish the datapath range atomically
+                // with the config swap.
+                self.synthetic_ip_table.reconfigure(&new_config.dns);
+                let (fake_base, fake_prefix) = self.synthetic_ip_table.ebpf_range();
+                if let Err(error) = ebpf.set_fake_ipv4_range(fake_base, fake_prefix) {
+                    warn!(%error, "Failed to publish Fake-IP range to eBPF after reload");
+                }
                 *config_guard = Arc::new(new_config);
                 match &self.quic_score_target {
                     Some(target) => {

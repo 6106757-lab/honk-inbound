@@ -168,6 +168,33 @@ impl ControlPlaneHandle {
                 observation.handoff(handoff.as_ref(), true);
                 observation.routing_started();
 
+                // Three-state Fake-IP restore, transparent TPROXY entry only:
+                // a destination inside the active synthetic range maps back to
+                // its domain; a miss is closed at once and never dialed direct.
+                let fake_ip_domain = if original_dst.port() != 53 {
+                    match self.synthetic_ip_table.lookup_ip(original_dst.ip()) {
+                        Some(domain) => Some(domain),
+                        None if self.synthetic_ip_table.contains_ip(original_dst.ip()) => {
+                            debug!(
+                                "Fake-IP miss for TCP {} from {}: closing without dialing",
+                                original_dst, client_addr
+                            );
+                            anyhow::ensure!(
+                                flow.retire(RetireAck {
+                                    close: close.take(),
+                                    outbound: None
+                                })
+                                .await,
+                                "TCP retirement failed"
+                            );
+                            return Ok(());
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
                 let pinned_dns_route = if original_dst.port() == 53 {
                     let handoff = handoff.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("transparent TCP DNS has no routing handoff")
@@ -237,7 +264,7 @@ impl ControlPlaneHandle {
 
                 // Skip sniffing when the datapath already made a final decision.
                 // In ip mode we always dial by original_dst.
-                let mut skip_sniff = matches!(dial_mode, DialMode::Ip);
+                let mut skip_sniff = matches!(dial_mode, DialMode::Ip) || fake_ip_domain.is_some();
                 if let Some(ref ho) = handoff {
                     let final_handoff = matches!(
                         ho.outbound,
@@ -271,14 +298,20 @@ impl ControlPlaneHandle {
                     debug!("SNI sniffed domain: {}", domain);
                 }
                 observation.tcp_sniffed(&sniff_result, handoff.as_ref());
-                let (domain, domain_verified, domain_verification) = self
-                    .apply_domain_reality_check(
-                        dial_mode,
-                        sniffed_domain,
-                        original_dst.ip(),
-                        client_addr,
-                    )
-                    .await;
+                let (domain, domain_verified, domain_verification) =
+                    if let Some(fake) = fake_ip_domain.clone() {
+                        // The synthetic answer already binds this address to the
+                        // exact domain; no SNI sniff or reality check is needed.
+                        (Some(fake), true, "fake_ip")
+                    } else {
+                        self.apply_domain_reality_check(
+                            dial_mode,
+                            sniffed_domain,
+                            original_dst.ip(),
+                            client_addr,
+                        )
+                        .await
+                    };
 
                 if !skip_sniff && let Some(ref ho) = handoff {
                     let cache_key = (original_dst, ho.outbound);
@@ -313,6 +346,7 @@ impl ControlPlaneHandle {
                             &conn_info,
                             domain_verified,
                             handoff.as_ref(),
+                            fake_ip_domain.is_some(),
                             #[cfg(feature = "native-api")]
                             observation.is_recording(),
                         )
@@ -339,7 +373,28 @@ impl ControlPlaneHandle {
                         .await;
                 }
 
-                let ipver = if original_dst.is_ipv6() {
+                // A Fake-IP flow dials the real destination resolved from the
+                // domain (IPv6-only domains on an IPv4 client included); the
+                // reply path keeps `original_dst` (the fake IP) as the source.
+                let fake_ip_flow = fake_ip_domain.is_some();
+                let dial_target = if let Some(domain) = fake_ip_domain.as_deref() {
+                    match self
+                        .resolve_fake_ip_target(domain, original_dst.port(), client_addr)
+                        .await
+                    {
+                        Some(target) => target,
+                        None => {
+                            debug!(
+                                "Fake-IP restore failed for {} ({}): no real address; closing",
+                                original_dst, domain
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    original_dst
+                };
+                let ipver = if dial_target.is_ipv6() {
                     IpVersion::V6
                 } else {
                     IpVersion::V4
@@ -383,7 +438,7 @@ impl ControlPlaneHandle {
                 // when the routed outbound has no usable IPv6 exit, close the
                 // connection now instead of letting the dial hang to timeout.
                 if super::routing::literal_ipv6_exit_unavailable(
-                    original_dst,
+                    dial_target,
                     &outbound_name,
                     &generation_group_manager,
                     ProbeDomain::Tcp,
@@ -414,7 +469,7 @@ impl ControlPlaneHandle {
                     final_owners,
                     health_ipver,
                 ) = {
-                    let context = tcp_score_context(original_dst, domain.as_deref(), ipver);
+                    let context = tcp_score_context(dial_target, domain.as_deref(), ipver);
                     let select = || {
                         crate::control::reload::resolve_outbound_plan_for_target(
                             &generation_config,
@@ -568,7 +623,7 @@ impl ControlPlaneHandle {
                 let raced = self
                     .race_candidates(
                         &candidate_refs,
-                        original_dst,
+                        dial_target,
                         target_domain.clone(),
                         &outbound_name,
                         outbound_kind,
@@ -629,7 +684,7 @@ impl ControlPlaneHandle {
                         {
                             let failed_node = candidates[0].id;
                             let context = tcp_score_context(
-                                original_dst,
+                                dial_target,
                                 target_domain.as_deref(),
                                 health_ipver,
                             );
@@ -686,7 +741,7 @@ impl ControlPlaneHandle {
                                 retried = match self
                                     .race_candidates(
                                         &nodes,
-                                        original_dst,
+                                        dial_target,
                                         target_domain.clone(),
                                         &outbound_name,
                                         outbound_kind,
@@ -807,6 +862,7 @@ impl ControlPlaneHandle {
                     network = "tcp",
                     outbound = %outbound_name,
                     dialer = %node.name,
+                    fake_ip = fake_ip_flow,
                     sniffed = target_domain.as_deref().unwrap_or(""),
                     ip = %original_dst,
                     dscp = dscp_val,
@@ -1009,7 +1065,7 @@ impl ControlPlaneHandle {
                 if relay_succeeded && outbound_name != "direct" && outbound_name != "block" {
                     self.replenish_tcp_pool(
                         node,
-                        (original_dst, target_domain),
+                        (dial_target, target_domain),
                         &runtime_generation,
                         connect_timeout,
                         score_reporter,
