@@ -6,6 +6,14 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.5-rc.3] - 2026-12-29
+
+### Fixed
+
+- Geoip selectors are now keyed by the geoip asset state and normalized category code, and both the traffic and DNS routers offer their lookup tries back during a reload so a single-side rebuild reuses the other router's tries instead of keeping a second copy of every referenced category resident or expanding it again; changed `geoip.dat` bytes change the source key and force a rebuild from the new data, and equal network lists still intern as one matcher.
+- A port-hopping Hysteria2 node now derives its node ID from its canonical hop set instead of the nominal port it never dials, and runtime reuse ignores a changed nominal address/port for hopping nodes, so a subscription fetch that draws a random nominal port keeps the same node identity, group membership, and live runtime sessions.
+- Geodata updates and full configuration validation now admit a node served by two subscriptions once — the active copy wins, then the first declared provider — matching startup and reload instead of failing with a duplicate node ID.
+
 ## [0.2.5-rc.2] - 2026-12-29
 
 ### Added
@@ -514,7 +522,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.2...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.3...HEAD
+[0.2.5-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.2...v0.2.5-rc.3
 [0.2.5-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.1...v0.2.5-rc.2
 [0.2.5-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.4...v0.2.5-rc.1
 [0.2.4]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.3...v0.2.4
