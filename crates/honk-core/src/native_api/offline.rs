@@ -2,6 +2,7 @@
 
 mod admission;
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
@@ -13,6 +14,7 @@ use honk_config::diagnostic::{
     DetailedDiagnostic, SafeValue, SettingPath, SettingSegment, SourceRef, finish_attempt,
 };
 use honk_config::error::{DetailedConfigError, ErrorCategory};
+use honk_config::node::Node;
 use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
 
 use crate::configuration::{DependencyReader, DependencySnapshot};
@@ -255,7 +257,8 @@ fn capture_inner(
         }
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
-    crate::control::reload::rebase_subscription_nodes(active, &mut config);
+    let retained = crate::control::reload::rebase_subscription_nodes(active, &mut config);
+    drop_repeated_cached_nodes(&retained, &mut config.nodes);
     config.validate_assembled().map_err(|mut error| {
         error.diagnostic.source = source.clone();
         error
@@ -324,6 +327,24 @@ fn capture_inner(
         dependencies,
         dependency_root: dependency_root.map(Path::to_path_buf),
     })
+}
+
+/// Drops cached nodes another provider already serves, as the runtime does at
+/// publication: the active copy wins, then the first declared provider.
+fn drop_repeated_cached_nodes(retained: &HashSet<uuid::Uuid>, nodes: &mut Vec<Node>) {
+    let active = |node: &Node| {
+        node.subscription_id
+            .is_some_and(|id| retained.contains(&id))
+    };
+    let mut owners: HashMap<_, _> = nodes
+        .iter()
+        .filter(|node| active(node))
+        .map(|node| (node.id, node.subscription_id))
+        .collect();
+    nodes.retain(|node| {
+        node.subscription_id.is_none()
+            || *owners.entry(node.id).or_insert(node.subscription_id) == node.subscription_id
+    });
 }
 
 /// Reads `reader` to its end into one buffer of the `expected` length, so a
