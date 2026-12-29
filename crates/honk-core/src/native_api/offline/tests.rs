@@ -812,6 +812,64 @@ fn revalidation_detects_a_new_higher_priority_dependency() {
 }
 
 #[test]
+fn disk_validated_config_retains_geo_bytes_and_recheck_still_sees_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut loaded = fixture(temp.path(), "");
+    loaded.config.routing = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+        "routing { dip(geoip: lab) -> direct\n fallback: direct }",
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .routing;
+    let active = loaded.config.clone();
+    let data_dir = Path::new(&active.global.data_dir);
+    fs::create_dir_all(data_dir).unwrap();
+    let path = data_dir.join("geoip.dat");
+    let dat = geoip_dat("lab", 2);
+    fs::write(&path, &dat).unwrap();
+    let requirements = GeoRequirements::for_traffic(&active.routing.rules);
+    let validated = validate_for_coordinator(
+        loaded.clone(),
+        loaded.sources[0].path.parent(),
+        &active,
+        data_dir,
+        SourceLimits::default(),
+        &mut Vec::new(),
+        &[],
+        None,
+        &[],
+    )
+    .unwrap();
+    let geo = validated
+        .geo_sources
+        .as_ref()
+        .expect("validated geo bytes are retained for the reload");
+    let snapshots = geo.snapshots(&requirements);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].sha256, crate::configuration::digest(&dat));
+    assert_eq!(
+        validated.dependencies,
+        validated
+            .recapture_dependencies(&active, data_dir, SourceLimits::default(), &[])
+            .unwrap()
+    );
+    let replacement = geoip_dat("lab", 3);
+    fs::write(&path, &replacement).unwrap();
+    let changed = validated
+        .recapture_dependencies(&active, data_dir, SourceLimits::default(), &[])
+        .unwrap();
+    assert_ne!(validated.dependencies, changed);
+    assert_eq!(
+        changed[0].sha256,
+        crate::configuration::digest(&replacement)
+    );
+    assert_eq!(
+        validated.geo_sources.unwrap().snapshots(&requirements)[0].sha256,
+        crate::configuration::digest(&dat)
+    );
+}
+
+#[test]
 fn geodata_overlay_compiles_and_retains_verified_bytes_instead_of_disk() {
     let directory = tempfile::tempdir().unwrap();
     let mut loaded = fixture(directory.path(), "");

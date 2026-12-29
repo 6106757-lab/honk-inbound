@@ -426,10 +426,18 @@ impl ControlPlane {
         let reuse_routing_state = routing_state_reusable(&current_config, &new_config)
             && current_router.geo_fingerprint() == traffic_geo_fingerprint;
         // Build the candidate completely before mutating live state. Network lists
-        // the live traffic router already holds keep its matchers, even when only
-        // the DNS router rebuilds.
+        // and geosite selectors the live traffic and DNS routers already hold keep
+        // their matchers, even when only one of the two rebuilds.
         let mut shared = crate::routing::SharedMatchers::default();
         shared.offer(current_router.ip_matchers());
+        shared.offer_geosite(
+            current_router.geosite_source_key(),
+            current_router.geosite_bindings(),
+        );
+        shared.offer_geosite(
+            current_dns_router.geosite_source_key(),
+            current_dns_router.geosite_bindings(),
+        );
         let new_router = if reuse_routing_state {
             current_router
         } else {

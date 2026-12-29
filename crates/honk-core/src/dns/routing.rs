@@ -194,7 +194,7 @@ mod compiler {
             DnsDomainMatcher::Geosite(code) => {
                 // `geosite_domains` already warns when a code expands to nothing.
                 let domains = assets.geosite_domains(std::slice::from_ref(code));
-                CompiledDomainMatcher::Geosite(shared.geosite(code, &domains))
+                CompiledDomainMatcher::Geosite(shared.geosite(assets.geosite_key(), code, &domains))
             }
         })
     }
@@ -235,7 +235,7 @@ mod matcher {
     use std::net::IpAddr;
     use std::sync::Arc;
 
-    use crate::routing::{BinaryLpmTrie, GeositeMatcher};
+    use crate::routing::{BinaryLpmTrie, GeositeMatcherRef};
 
     #[derive(Clone)]
     pub(super) enum CompiledDomainMatcher {
@@ -243,7 +243,7 @@ mod matcher {
         Suffix(String),
         Keyword(String),
         Regex(regex::Regex),
-        Geosite(Arc<GeositeMatcher>),
+        Geosite(GeositeMatcherRef),
     }
 
     impl CompiledDomainMatcher {
@@ -261,7 +261,7 @@ mod matcher {
                 }
                 Self::Keyword(keyword) => domain.contains(keyword),
                 Self::Regex(regex) => regex.is_match(domain),
-                Self::Geosite(matcher) => matcher.matches(domain),
+                Self::Geosite(selector) => selector.matcher.matches(domain),
             }
         }
     }
@@ -432,6 +432,8 @@ pub struct DnsRouter {
     rule_count: usize,
     geo_fingerprint: [u8; 32],
     geo_requirements: GeoRequirements,
+    /// Identity of the geosite source the domain matchers were built from.
+    geosite_source_key: [u8; 32],
     #[cfg(feature = "native-api")]
     geo_assets: std::sync::Arc<[crate::routing::GeoAssetSnapshot]>,
 }
@@ -511,6 +513,7 @@ impl DnsRouter {
         shared: &mut SharedMatchers,
     ) -> anyhow::Result<Self> {
         let assets = GeoAssets::from_sources(requirements, geo_sources);
+        let geosite_source_key = assets.geosite_key();
         let compiled = compile(request, response, &assets, shared)?;
         Ok(Self {
             rule_count: compiled.request_rules.len() + compiled.response_rules.len(),
@@ -521,6 +524,7 @@ impl DnsRouter {
             fixed_domain_ttl: fixed_domain_ttl.clone(),
             geo_fingerprint: geo_sources.fingerprint_for(requirements),
             geo_requirements: requirements.clone(),
+            geosite_source_key,
             #[cfg(feature = "native-api")]
             geo_assets: geo_sources.snapshots(requirements).into(),
         })
@@ -708,6 +712,25 @@ impl DnsRouter {
     }
     #[cfg(test)]
     pub(crate) fn geosite_matchers(&self) -> Vec<&std::sync::Arc<crate::routing::GeositeMatcher>> {
+        self.geosite_selectors()
+            .map(|selector| &selector.matcher)
+            .collect()
+    }
+
+    pub(crate) fn geosite_source_key(&self) -> [u8; 32] {
+        self.geosite_source_key
+    }
+
+    /// Every geosite selector matcher this router holds with its normalized
+    /// code, so a rebuild from the same asset bytes can offer them back.
+    pub(crate) fn geosite_bindings(
+        &self,
+    ) -> impl Iterator<Item = (&str, &std::sync::Arc<crate::routing::GeositeMatcher>)> {
+        self.geosite_selectors()
+            .map(|selector| (selector.code.as_ref(), &selector.matcher))
+    }
+
+    fn geosite_selectors(&self) -> impl Iterator<Item = &crate::routing::GeositeMatcherRef> {
         self.request_rules
             .iter()
             .flat_map(|rule| &rule.conditions)
@@ -718,10 +741,9 @@ impl DnsRouter {
             })
             .flatten()
             .filter_map(|matcher| match matcher {
-                matcher::CompiledDomainMatcher::Geosite(matcher) => Some(matcher),
+                matcher::CompiledDomainMatcher::Geosite(selector) => Some(selector),
                 _ => None,
             })
-            .collect()
     }
 
     #[cfg(test)]

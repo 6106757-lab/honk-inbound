@@ -20,7 +20,7 @@ use crate::control::ControlPlane;
 use crate::dns::forwarder::HostsSourceSet;
 use crate::dns::policy::PolicyId;
 use crate::dns::routing::DnsRouter;
-use crate::routing::{GeoRequirements, GeoSourceSet, Router};
+use crate::routing::{GeoRequirements, GeoSourceSet, Router, SharedMatchers};
 use crate::subscription::{StoredBodies, parse_subscription_content_with_diagnostics};
 
 /// Upper bound for one standard asset read during offline validation. A
@@ -32,6 +32,9 @@ pub(crate) struct ValidatedConfig {
     pub(crate) sources: Vec<SourceSnapshot>,
     pub(crate) dependencies: Vec<DependencySnapshot>,
     pub(crate) geo_sources: Option<GeoSourceSet>,
+    /// The geo bytes came from an explicit asset overlay, so the files on disk
+    /// are not expected to match them during a recheck.
+    geo_from_assets: bool,
     ech_paths: Vec<String>,
     dependency_root: Option<PathBuf>,
 }
@@ -41,7 +44,7 @@ pub(crate) struct CapturedConfig {
     pub(crate) sources: Vec<SourceSnapshot>,
     pub(crate) dependencies: Vec<DependencySnapshot>,
     geo: GeoSourceSet,
-    retain_geo: bool,
+    geo_from_assets: bool,
     hosts: HostsSourceSet,
     ech_paths: Vec<String>,
     dependency_root: Option<PathBuf>,
@@ -315,7 +318,7 @@ fn capture_inner(
         config,
         sources,
         geo,
-        retain_geo: geo_override.is_some(),
+        geo_from_assets: geo_override.is_some(),
         hosts,
         ech_paths,
         dependencies,
@@ -352,9 +355,15 @@ fn geo_dependencies(
     geo: &GeoSourceSet,
     requirements: &GeoRequirements,
 ) -> io::Result<Vec<DependencySnapshot>> {
+    geo_dependency_snapshots(&geo.snapshots(requirements))
+}
+
+fn geo_dependency_snapshots(
+    snapshots: &[crate::routing::GeoAssetSnapshot],
+) -> io::Result<Vec<DependencySnapshot>> {
     let mut dependencies: Vec<DependencySnapshot> = Vec::new();
-    for snapshot in geo.snapshots(requirements) {
-        let path = canonical_asset(&snapshot.path.ok_or(io::ErrorKind::InvalidData)?)?;
+    for snapshot in snapshots {
+        let path = canonical_asset(snapshot.path.as_ref().ok_or(io::ErrorKind::InvalidData)?)?;
         let reader = DependencyReader::Geo(snapshot.kind);
         if let Some(dependency) = dependencies.iter_mut().find(|dependency| {
             dependency.path == path
@@ -365,7 +374,7 @@ fn geo_dependencies(
         } else {
             dependencies.push(DependencySnapshot {
                 path,
-                sha256: snapshot.sha256,
+                sha256: snapshot.sha256.clone(),
                 bytes: snapshot.size_bytes as usize,
                 asset: true,
                 readers: vec![reader],
