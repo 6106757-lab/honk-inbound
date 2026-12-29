@@ -424,12 +424,6 @@ impl Default for RoutingMeta {
 pub const DEFAULT_FAKE_IPV4_BASE: u32 = u32::from_be_bytes([198, 18, 0, 0]);
 pub const DEFAULT_FAKE_IPV4_PREFIX_LEN: u32 = 16;
 
-/// Layout of the runtime `FAKE_IPV4_RANGE_MAP` array (2 × u32) written by
-/// userspace: `[0]` is the host-order range base, `[1]` the prefix length
-/// (`0` disables Fake-IP interception in the datapath).
-pub const FAKE_IPV4_RANGE_BASE_INDEX: u32 = 0;
-pub const FAKE_IPV4_RANGE_PREFIX_INDEX: u32 = 1;
-
 /// Whether `addr` (host-order IPv4, e.g. `u32::from_be_bytes([198, 18, 1, 2])`)
 /// lies inside the Fake-IP range `base/prefix_len`. A zero base or a prefix
 /// length outside `1..=32` matches nothing, so an unwritten map disables the
