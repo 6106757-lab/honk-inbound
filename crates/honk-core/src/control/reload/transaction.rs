@@ -430,6 +430,14 @@ impl ControlPlane {
         // their matchers, even when only one of the two rebuilds.
         let mut shared = crate::routing::SharedMatchers::default();
         shared.offer(current_router.ip_matchers());
+        shared.offer_geoip(
+            current_router.geoip_source_key(),
+            current_router.geoip_bindings(),
+        );
+        shared.offer_geoip(
+            current_dns_router.geoip_source_key(),
+            current_dns_router.geoip_bindings(),
+        );
         shared.offer_geosite(
             current_router.geosite_source_key(),
             current_router.geosite_bindings(),
