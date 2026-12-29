@@ -62,6 +62,25 @@ pub fn datapath_ready() -> bool {
 #[btf_map]
 pub static DATAPATH_FLAGS_MAP: Array<u32, 1, 0> = Array::new();
 
+/// Runtime Fake-IP IPv4 range written by the control plane: `[0]` is the
+/// host-order range base and `[1]` the prefix length (`0` disables the
+/// datapath Fake-IP interception when `dns.fake_ip` is `off`).
+#[btf_map]
+pub static FAKE_IPV4_RANGE_MAP: Array<u32, 2, 0> = Array::new();
+
+#[inline(always)]
+pub fn fake_ipv4_range() -> (u32, u32) {
+    let base = FAKE_IPV4_RANGE_MAP
+        .get(honk_ebpf_common::FAKE_IPV4_RANGE_BASE_INDEX)
+        .copied()
+        .unwrap_or(0);
+    let prefix = FAKE_IPV4_RANGE_MAP
+        .get(honk_ebpf_common::FAKE_IPV4_RANGE_PREFIX_INDEX)
+        .copied()
+        .unwrap_or(0);
+    (base, prefix)
+}
+
 /// Route-time offload policy is cached per flow; UDP staging paths re-read
 /// only the enabled/readiness fence before publishing an exact pending mark.
 #[inline(always)]

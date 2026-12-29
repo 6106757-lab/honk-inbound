@@ -655,6 +655,19 @@ impl EbpfBackend for RealEbpfBackend {
         self.array_set("DATAPATH_FLAGS_MAP", 0, &flags)
     }
 
+    fn set_fake_ipv4_range(&mut self, base: u32, prefix_len: u32) -> anyhow::Result<()> {
+        self.array_set(
+            "FAKE_IPV4_RANGE_MAP",
+            honk_ebpf_common::FAKE_IPV4_RANGE_BASE_INDEX,
+            &base,
+        )?;
+        self.array_set(
+            "FAKE_IPV4_RANGE_MAP",
+            honk_ebpf_common::FAKE_IPV4_RANGE_PREFIX_INDEX,
+            &prefix_len,
+        )
+    }
+
     fn quiesce_udp_staging(&mut self) -> anyhow::Result<()> {
         self.quiesce_staged_udp()
     }
