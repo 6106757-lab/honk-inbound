@@ -1,5 +1,0 @@
-Fixed
-
-- A group's `detour:` now applies only to flows whose own selection path passes through the group that names it. A member group's front no longer attaches itself to the sibling members of a group that merely references it, so one member group's unreachable front can no longer fail (and, through dial-failure accounting, mark dead) nodes selected from another member group.
-- Manual group probes, the periodic fronted-group refresh, and the clash delay tests measure each member through the front on that member's own path instead of one front shared by the whole group.
-- A detour failure is never charged to the node it carries. A front that cannot be set up — its group selects no member, or the leg never got a front — used to be blamed on the rider, whose six following traffic failures then marked a healthy node dead and cut its flows. Dial failures (TCP and UDP) now charge only a named front, and a probe that fails on the node's own front is reported as a front failure with no observation about the node, so the health ledger no longer marks the rider dead.
