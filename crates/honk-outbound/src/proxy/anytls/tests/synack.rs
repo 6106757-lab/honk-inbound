@@ -120,9 +120,21 @@ async fn synack_deadline_tolerates_three_second_latency() {
     tokio::task::yield_now().await;
     assert!(session.peer_supports_synack.load(Ordering::Acquire));
 
-    let stream = session
+    // The first stream takes sid 1, which predates SYNACK tracking; the
+    // second is the tracked carrier open whose deadline this test exercises.
+    let _first = session
         .open_stream_direct(
             vec![0x01, 1, 1, 1, 1, 0, 80],
+            session.try_reserve().unwrap(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        read_frame(&mut server).await.unwrap();
+    }
+    let stream = session
+        .open_stream_direct(
+            vec![0x01, 2, 2, 2, 2, 0, 80],
             session.try_reserve().unwrap(),
         )
         .await
@@ -342,7 +354,9 @@ async fn synack_deadlines_do_not_share_elapsed_time() {
     acknowledged.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"acknowledged");
 
-    tokio::time::advance(Duration::from_millis(1600)).await;
+    // 500ms have passed since the unanswered open; stop just short of its
+    // six-second deadline, then cross it.
+    tokio::time::advance(SYNACK_TIMEOUT - Duration::from_millis(700)).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(1), unanswered.read(&mut [0; 1]))
             .await
@@ -350,7 +364,7 @@ async fn synack_deadlines_do_not_share_elapsed_time() {
         "the later open keeps its own full deadline"
     );
 
-    tokio::time::advance(Duration::from_millis(1000)).await;
+    tokio::time::advance(Duration::from_millis(300)).await;
     tokio::task::yield_now().await;
     let error = tokio::time::timeout(Duration::from_millis(100), unanswered.read(&mut [0; 1]))
         .await
