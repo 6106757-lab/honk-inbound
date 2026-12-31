@@ -14,6 +14,8 @@ Entries live in [changes/](changes/) until release.
 
 ### Fixed
 
+- Real-traffic failures no longer mark a node dead on their own: they record the observation and trigger the failing domain's existing emergency health probe (2s cooldown, node-deduplicated) whose probe threshold decides liveness, so a burst of failed flows to one blocked target cannot eject a healthy node.
+- Dial-failure strike demotion coalesces failures within a 2-second window, so a same-millisecond burst of concurrent dial failures counts once and cannot instantly demote a node, while sustained failures still accumulate.
 - AnyTLS now tolerates high-latency peers instead of tearing down healthy sessions and streams after three seconds: the SYNACK deadline, the mid-frame stall timeout after an inbound budget wait, and the overflow reader-stall grace all allow six seconds.
 - A DNS over TCP or TLS query retries on a new connection when the reused one fails, instead of on another idle one that the upstream may have closed as well.
 - Geodata updates and full configuration validation no longer fail because two subscriptions serve the same node; startup and reload already accept that.
