@@ -120,6 +120,10 @@ pub enum HttpProbeResult {
     WarmSuccess(Duration),
     SetupFailure(String),
     ExchangeFailure(String),
+    /// The probe failed on the node's own detour (its front): the front could
+    /// not carry the leg, so the outcome says nothing about the node itself
+    /// and must not charge its health.
+    FrontFailure(String),
     LocalRefusal(crate::proxy::PacketRejection),
     Cancelled,
 }
