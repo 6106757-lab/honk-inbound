@@ -325,7 +325,19 @@ fn retired_generation_dial_failures_do_not_poison_health() {
         );
     }
 
-    assert!(!live.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    // The live generation records every traffic failure (and leaves liveness
+    // to the emergency probe); the retired generation records nothing.
+    assert_eq!(
+        live.get_probe_history(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+            .len(),
+        50
+    );
+    assert!(live.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(
+        retired
+            .get_probe_history(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+            .is_empty()
+    );
     assert!(retired.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
 }
 
@@ -566,6 +578,9 @@ async fn detour_hop_failure_still_demotes_front_not_rider_on_tcp_dial() {
     );
     let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
     assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    // Failures inside the 2s coalescing window count once, so the second
+    // failure must cross the window to complete the strike streak.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     assert_ride_race_fails(&handle, &ride, &generation, target).await;
     assert!(
         handle

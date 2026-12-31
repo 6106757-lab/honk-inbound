@@ -1077,9 +1077,15 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
             alive_set.get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
             Some(Duration::from_millis(999)),
         );
-        alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);
+        let now = std::time::Instant::now();
+        alive_set.record_dial_failure_at(member.id, ProbeDomain::Tcp, IpVersion::V4, now);
         assert!(!alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
-        alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);
+        alive_set.record_dial_failure_at(
+            member.id,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            now + Duration::from_secs(2),
+        );
         assert!(alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
     }
 }
