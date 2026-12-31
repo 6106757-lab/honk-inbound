@@ -141,8 +141,10 @@ impl ControlPlaneHandle {
                     // SS, VLESS and Socks5 cannot ride a group detour on UDP:
                     // their detoured dial is refused inside the dial. Refuse
                     // here, before any Score attempt or dial, so the candidate
-                    // fails fast and the next staggered candidate starts.
-                    if detour.is_some()
+                    // fails fast and the next staggered candidate starts. The
+                    // refusal is tagged as a detour setup failure, so it is not
+                    // charged to the rider that named the front.
+                    if let Some(path) = &detour
                         && matches!(
                             node.protocol(),
                             honk_config::types::NodeProtocol::SS
@@ -150,7 +152,14 @@ impl ControlPlaneHandle {
                                 | honk_config::types::NodeProtocol::Socks5
                         )
                     {
-                        anyhow::bail!("this protocol cannot carry a detour a group names on UDP");
+                        anyhow::bail!(honk_outbound::proxy::DetourHopFailure {
+                            hop: 0,
+                            node: None,
+                            node_name: path.target_description(),
+                            error: anyhow::anyhow!(
+                                "this protocol cannot carry a detour a group names on UDP"
+                            ),
+                        });
                     }
                     #[cfg(feature = "native-api")]
                     let mut native_attempt = native.as_ref().and_then(|observation| {
@@ -317,22 +326,22 @@ impl ControlPlaneHandle {
             on_dial_error: {
                 let alive_set = self.alive_set.clone();
                 let runtime_generation = Arc::clone(runtime_generation);
-                // A hop-tagged failure blames the front that actually
-                // failed, not the rider that asked for the dial; a setup
-                // failure names no front — the leg never got a node — so
-                // the rider that asked for the dial is charged, as before
-                // the hop attribution landed.
+                // A detour failure is never the rider's (see the TCP dial):
+                // the named front is charged, and a detour that could not be
+                // set up charges nobody. Only the rider's own dial charges the
+                // rider.
                 Arc::new(
                     move |node, error| match honk_outbound::proxy::failed_hop(error) {
                         Some(hop) => {
-                            let blamed = hop.node.unwrap_or(node.id);
-                            report_dial_failure_if_current(
-                                &runtime_generation,
-                                &alive_set,
-                                blamed,
-                                ProbeDomain::DataUdp,
-                                scheduler_ipver,
-                            );
+                            if let Some(blamed) = hop.node {
+                                report_dial_failure_if_current(
+                                    &runtime_generation,
+                                    &alive_set,
+                                    blamed,
+                                    ProbeDomain::DataUdp,
+                                    scheduler_ipver,
+                                );
+                            }
                         }
                         None => {
                             report_dial_failure_if_current(

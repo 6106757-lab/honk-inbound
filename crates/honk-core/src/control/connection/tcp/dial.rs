@@ -295,21 +295,25 @@ impl ControlPlaneHandle {
                             rejection = Some(e);
                             break;
                         }
-                        // A hop-tagged failure blames the front that actually
-                        // failed, not the rider that asked for the dial; a
-                        // setup failure names no front — the leg never got a
-                        // node — so the rider that asked for the dial is
-                        // charged, as before the hop attribution landed.
+                        // A detour failure is never the rider's: the leg is
+                        // not the rider's own path out. When the leg names the
+                        // front it dialled, that front is charged; when it names
+                        // none — the detour could not be set up, or its group
+                        // selected no node — nobody is, because a rider whose
+                        // front is down may be perfectly healthy behind a
+                        // working one. Only a failure on the rider's own dial
+                        // charges the rider.
                         match honk_outbound::proxy::failed_hop(&e) {
                             Some(hop) => {
-                                let blamed = hop.node.unwrap_or(node.id);
-                                report_dial_failure_if_current(
-                                    &runtime_generation,
-                                    &ctx.alive_set,
-                                    blamed,
-                                    ProbeDomain::Tcp,
-                                    ipver,
-                                );
+                                if let Some(blamed) = hop.node {
+                                    report_dial_failure_if_current(
+                                        &runtime_generation,
+                                        &ctx.alive_set,
+                                        blamed,
+                                        ProbeDomain::Tcp,
+                                        ipver,
+                                    );
+                                }
                             }
                             None => {
                                 report_dial_failure_if_current(
