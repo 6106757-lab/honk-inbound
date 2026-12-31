@@ -76,6 +76,8 @@ impl ControlPlaneHandle {
                 .get(&node.id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            #[cfg(not(feature = "native-api"))]
+            let chain: &[String] = &[];
             #[cfg(feature = "native-api")]
             if candidates.len() == 1 {
                 native.selected(chain, &node);
@@ -125,45 +127,39 @@ impl ControlPlaneHandle {
                         }
                     };
                     let scope = generation.dial_scope(on_start);
-                    // The detour the flow's group names, if any: it belongs to
-                    // the group rather than to the node, so it is resolved
-                    // here where both are known.
+                    // The detour the flow's own selection path names, if any:
+                    // it belongs to the group the flow rode, not to the node
+                    // it landed on, so it is resolved here where both are
+                    // known.
                     //
-                    // When a candidate was reached through a group's `final:`
-                    // fallback, `outbound` still names the routing group (e.g.
-                    // "Final"), which carries no `detour:` of its own and is not
-                    // linked to the fallback group by a member edge — so looking
-                    // the detour up by `outbound` returns nothing and the front
-                    // is silently dropped. The selection chain records the real
-                    // owning group as its second-to-last element (e.g.
-                    // "Lianshi"); if the routing group resolves to no detour we
-                    // fall back to that owning group, so its `detour:` (and
-                    // anything it inherits) still applies to the dial.
+                    // The chain is `[routing group, ..sub-groups, node]`, so
+                    // the first `detour:` along it is the one this flow
+                    // actually leaves through. Resolving by the routing group
+                    // name alone would miss a detour on the sub-group that
+                    // selected the node (e.g. a `final:` fallback group), and
+                    // walking the routing group's whole member graph would
+                    // apply a sibling member group's front to a flow that
+                    // never selected through it. A build without the chain
+                    // falls back to the routing group name, whose own
+                    // `detour:` still applies as it always has.
+                    let routing_only;
+                    let detour_chain = if chain.is_empty() {
+                        routing_only = vec![outbound.clone()];
+                        routing_only.as_slice()
+                    } else {
+                        chain
+                    };
                     let group_detour = {
                         // `config` is a tokio lock and `group_manager` a
                         // parking_lot one: only the first is a future.
                         let config = ctx.config.read().await;
                         let manager = ctx.group_manager.read();
-                        // The selection chain (native-api only) records the real
-                        // owning group as its second-to-last element; the shared
-                        // resolver falls back to it when the routing group itself
-                        // resolves to none (the `final:` fallback case).
-                        #[cfg(feature = "native-api")]
-                        let owning_group = chain
-                            .get(chain.len().saturating_sub(2))
-                            .map(String::as_str)
-                            .filter(|g| {
-                                !g.is_empty() && *g != node.name.as_str() && *g != outbound.as_str()
-                            });
-                        #[cfg(not(feature = "native-api"))]
-                        let owning_group: Option<&str> = None;
                         crate::control::node_detour::group_detour_for_chain(
                             &config,
                             &ctx.proxy_registry,
                             &generation,
                             &manager,
-                            &outbound,
-                            owning_group,
+                            detour_chain,
                             node.protocol(),
                         )
                     };

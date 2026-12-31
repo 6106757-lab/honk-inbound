@@ -1,5 +1,6 @@
 use super::*;
 
+mod detour_chains;
 #[cfg(feature = "flow-observation")]
 mod observation;
 mod selector_networks;

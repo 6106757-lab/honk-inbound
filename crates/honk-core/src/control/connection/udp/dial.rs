@@ -109,20 +109,17 @@ impl ControlPlaneHandle {
                 let runtime_generation = Arc::clone(&prepare_generation);
                 let feedback = feedback.get(index).cloned().flatten();
                 let selection_chain = selection_chains.get(index).cloned().unwrap_or_default();
-                // The selection chain records the real owning group as its
-                // second-to-last element. When a candidate was reached through a
-                // group's `final:` fallback the routing group carries no detour
-                // of its own, so resolve the detour by the owning group instead
-                // of the routing group name (see the TCP dial for the rationale).
-                // Owned to survive into the inner async block without dangling.
-                let owning_group: Option<String> = selection_chain
-                    .get(selection_chain.len().saturating_sub(2))
-                    .filter(|g| {
-                        !g.is_empty()
-                            && g.as_str() != node.name.as_str()
-                            && g.as_str() != detour_outbound.as_str()
-                    })
-                    .cloned();
+                // The chain is `[routing group, ..sub-groups, node]`; the first
+                // `detour:` along it is the one this flow leaves through, so a
+                // sub-group's detour applies when that sub-group selected the
+                // node, and a sibling member group's never does (see the TCP
+                // dial for the rationale). An empty chain falls back to the
+                // routing group name, whose own `detour:` still applies.
+                let detour_chain = if selection_chain.is_empty() {
+                    vec![detour_outbound.to_string()]
+                } else {
+                    selection_chain.clone()
+                };
                 let udp_pool = Arc::clone(&udp_pool);
                 let alive_set = Arc::clone(&alive_set);
                 let dial_target = dial_target;
@@ -130,7 +127,6 @@ impl ControlPlaneHandle {
                 let detour_config = Arc::clone(&detour_config);
                 let detour_manager = Arc::clone(&detour_manager);
                 let detour_proxies = Arc::clone(&detour_proxies);
-                let detour_outbound = detour_outbound.clone();
                 #[cfg(feature = "native-api")]
                 let native = native.clone();
                 Box::pin(async move {
@@ -139,8 +135,7 @@ impl ControlPlaneHandle {
                         &detour_proxies,
                         &runtime_generation,
                         &detour_manager,
-                        &detour_outbound,
-                        owning_group.as_deref(),
+                        &detour_chain,
                         node.protocol(),
                     );
                     // SS, VLESS and Socks5 cannot ride a group detour on UDP:
