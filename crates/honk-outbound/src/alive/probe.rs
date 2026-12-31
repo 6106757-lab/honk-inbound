@@ -47,7 +47,7 @@ impl AliveDialerSet {
         }
         let changed = match latency {
             Some(latency) => self.record_probe_latency_state(node_id, domain, ipver, latency),
-            None => self.mark_unavailable_state(node_id, domain, ipver, false, false),
+            None => self.mark_unavailable_state(node_id, domain, ipver, false),
         };
         // Removal and result mutation have one order. Notifications run unlocked;
         // a reentrant resolver/callback must not authorize another old update.
