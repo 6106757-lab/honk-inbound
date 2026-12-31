@@ -1196,6 +1196,73 @@ impl HttpProber for MockHttpProber {
     }
 }
 
+/// A node whose own front cannot carry the probe must not lose its liveness:
+/// the front is what failed, and the panel's `alive` flag for the node is
+/// exactly what a front outage used to destroy. The registration is aged past
+/// the grace period so a failure here really would count.
+#[tokio::test]
+async fn a_front_failure_never_marks_the_node_dead() {
+    let set = AliveDialerSet::new();
+    set.enable_health_history();
+    let node = id(41);
+    set.register_node(node, "fronted".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::FrontFailure("front down".into()),
+        }),
+        "http://127.0.0.1".into(),
+        "HEAD".into(),
+    )
+    .await;
+    for _ in 0..6 {
+        assert!(
+            !set.probe_node(node, Duration::from_millis(50)).await,
+            "a front failure is not a healthy probe"
+        );
+    }
+    assert!(
+        set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4),
+        "a front failure must never mark the rider dead"
+    );
+    assert!(
+        set.health_observations(node).is_empty(),
+        "a front failure is no observation about the node"
+    );
+}
+
+/// Control for the test above: a probe that does carry node evidence still
+/// marks the node dead, so the previous assertion is not vacuous.
+#[tokio::test]
+async fn a_node_evidence_failure_still_marks_the_node_dead() {
+    let set = AliveDialerSet::new();
+    set.enable_health_history();
+    let node = id(42);
+    set.register_node(node, "rider".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    let (prober, _calls) =
+        TargetHttpProber::new(|_, _| HttpProbeResult::SetupFailure("down".into()));
+    set.set_http_probe(Arc::new(prober), "http://127.0.0.1".into(), "HEAD".into())
+        .await;
+    for _ in 0..3 {
+        set.probe_node(node, Duration::from_millis(50)).await;
+    }
+    assert!(
+        !set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4),
+        "a node's own repeated failure must still mark it dead"
+    );
+    assert!(
+        set.health_observations(node)
+            .iter()
+            .any(|observation| observation.state == HealthState::Unavailable),
+        "the node's own failure is recorded as its observation"
+    );
+}
+
 struct DelayedHttpProber {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -5579,7 +5646,9 @@ impl HttpProber for TargetHttpProber {
                     SystemTime::now(),
                 ))
             }
-            HttpProbeResult::LocalRefusal(_) | HttpProbeResult::Cancelled => None,
+            HttpProbeResult::LocalRefusal(_)
+            | HttpProbeResult::FrontFailure(_)
+            | HttpProbeResult::Cancelled => None,
         };
         Box::pin(async move {
             HttpProbeOutcome {
