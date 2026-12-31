@@ -14,6 +14,7 @@ Entries live in [changes/](changes/) until release.
 
 ### Fixed
 
+- AnyTLS now tolerates high-latency peers instead of tearing down healthy sessions and streams after three seconds: the SYNACK deadline, the mid-frame stall timeout after an inbound budget wait, and the overflow reader-stall grace all allow six seconds.
 - A DNS over TCP or TLS query retries on a new connection when the reused one fails, instead of on another idle one that the upstream may have closed as well.
 - Geodata updates and full configuration validation no longer fail because two subscriptions serve the same node; startup and reload already accept that.
 - A group's `detour:` now applies only to flows whose own selection path passes through the group that names it. A member group's front no longer attaches itself to the sibling members of a group that merely references it, so one member group's unreachable front can no longer fail (and, through dial-failure accounting, mark dead) nodes selected from another member group.
