@@ -21,6 +21,15 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info};
 
 const EPHEMERAL_BIND_ATTEMPTS: usize = 32;
+
+/// Pause after an accept failure that will repeat until a resource is freed:
+/// running out of file descriptors makes every `accept` fail immediately, so
+/// without a backoff the listener spins on one CPU core.
+fn accept_backoff(error: &io::Error) -> Option<std::time::Duration> {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+        .then(|| std::time::Duration::from_millis(100))
+}
+
 const fn standalone_tcp_capacity(total_connection_capacity: usize) -> usize {
     if total_connection_capacity == 0 {
         0
@@ -667,6 +676,9 @@ async fn run_tcp_supervisor(
                             error_kind = ?error.kind(),
                             "standalone TCP DNS accept failed"
                         );
+                        if let Some(delay) = accept_backoff(&error) {
+                            tokio::time::sleep(delay).await;
+                        }
                         continue;
                     }
                 };

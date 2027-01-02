@@ -704,3 +704,22 @@ async fn query_start_spawns_only_unfinished_work_and_retains_panics() {
     start_query(&mut children, &phase, &mut failure, panicking).await;
     assert!(failure.is_some(), "a query panic must fail teardown");
 }
+
+/// Only descriptor exhaustion repeats immediately; other accept errors return
+/// to `accept` at once. The backoff keeps an EMFILE/ENFILE loop off the CPU.
+#[test]
+fn accept_backoff_pauses_only_when_descriptors_run_out() {
+    for raw in [libc::EMFILE, libc::ENFILE] {
+        assert_eq!(
+            accept_backoff(&std::io::Error::from_raw_os_error(raw)),
+            Some(Duration::from_millis(100))
+        );
+    }
+    for error in [
+        std::io::Error::from_raw_os_error(libc::ECONNABORTED),
+        std::io::Error::from_raw_os_error(libc::EINTR),
+        std::io::Error::other("other"),
+    ] {
+        assert_eq!(accept_backoff(&error), None);
+    }
+}
