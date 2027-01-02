@@ -108,13 +108,15 @@ impl Node {
             return Err(invalid(Some("name"), "node name must not be empty"));
         }
         if self.host().trim().is_empty()
-            || self.port == 0
             || (self.host.is_empty() && self.address.matches(':').count() > 1)
         {
             return Err(invalid(
                 None,
-                "node requires an effective host and nonzero explicit port; address-only IPv6 is unsupported",
+                "node requires an effective host; address-only IPv6 is unsupported",
             ));
+        }
+        if self.port == 0 {
+            return Err(invalid(Some("port"), "node port must not be zero"));
         }
         if let Some(transport) = self.transport() {
             xhttp_stream_transport(&transport.transport)
