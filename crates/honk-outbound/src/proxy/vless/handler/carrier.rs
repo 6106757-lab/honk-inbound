@@ -33,7 +33,7 @@ impl VLessHandler {
             let stream =
                 crate::proxy::transport::wrap_transport(node, tcp, connect_timeout, detour, ctx)
                     .await?;
-            return start_boxed(encryption, stream, &header, vision).await;
+            return start_boxed(encryption, stream, &header, vision, connect_timeout).await;
         }
         if encryption.is_none()
             && vision.is_some()
@@ -84,7 +84,7 @@ impl VLessHandler {
             None => stream,
         };
         let stream = crate::proxy::transport::wrap_after_tls(node, stream).await?;
-        start_boxed(encryption, stream, &header, vision).await
+        start_boxed(encryption, stream, &header, vision, connect_timeout).await
     }
 
     pub(super) async fn dial_base(
@@ -219,7 +219,7 @@ impl VLessHandler {
                 let vision = runtime.node.vless().unwrap().is_vision().then_some(uuid);
                 let encryption = self.encryption_config(&runtime.node)?;
                 Ok((
-                    start_boxed(encryption, stream, &header, vision).await?,
+                    start_boxed(encryption, stream, &header, vision, timeout).await?,
                     preparation,
                 ))
             }))
@@ -303,14 +303,24 @@ impl VLessHandler {
 
 /// Completes the VLESS request on a boxed carrier, layering the configured
 /// encryption underneath so every outer transport shares one completion path.
-async fn start_boxed(
+pub(super) async fn start_boxed(
     encryption: Option<Arc<crate::proxy::vless::encryption::ClientConfig>>,
     stream: Box<dyn AsyncReadWrite>,
     header: &[u8],
     vision: Option<[u8; 16]>,
+    timeout: std::time::Duration,
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     Ok(match encryption {
-        Some(config) => start(config.connect(stream).await?, header, vision).await?,
+        Some(config) => tokio::time::timeout(timeout, async {
+            anyhow::Ok(start(config.connect(stream).await?, header, vision).await?)
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "VLESS Encryption handshake timeout",
+            )
+        })??,
         None => start(stream, header, vision).await?,
     })
 }

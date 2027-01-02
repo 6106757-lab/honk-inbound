@@ -393,7 +393,13 @@ fn parse_sni_extension(data: &[u8]) -> Option<String> {
 
 /// Parse HTTP request and extract the Host header.
 fn parse_http_host(data: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(data).ok()?;
+    // Only the request head is text: binary body bytes may arrive in the
+    // same read, so stop at the header terminator before the UTF-8 check.
+    let head = data
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(data, |end| &data[..end]);
+    let text = std::str::from_utf8(head).ok()?;
 
     if !text.starts_with("GET ")
         && !text.starts_with("POST ")
@@ -582,6 +588,9 @@ mod tests {
         let data = b"GET /index.html HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: curl\r\n\r\n";
         let result = parse_http_host(data);
         assert_eq!(result, Some("www.example.com".to_string()));
+
+        let data = b"POST / HTTP/1.1\r\nHost: www.example.com\r\n\r\n\xff\x00";
+        assert_eq!(parse_http_host(data).as_deref(), Some("www.example.com"));
     }
 
     #[test]
