@@ -56,6 +56,16 @@ impl Worker {
                 if !diagnostics.iter().any(|diagnostic|diagnostic==error.diagnostic.as_ref()){diagnostics.push(error.diagnostic.as_ref().clone());}
             }
             let sources=result.as_ref().map(|loaded|loaded.sources.as_slice()).unwrap_or(&initial_sources);
+            // Includes may load files the request did not submit; a failed load keeps no
+            // snapshots, so the diagnostics then name them through their source tables.
+            let ids=if request.mode=="full" {
+                let loaded:Vec<PathBuf>=if sources.is_empty() {
+                    diagnostics.iter().filter_map(|diagnostic|diagnostic_path(&diagnostic.source)).collect()
+                } else {
+                    sources.iter().map(|source|source.path.clone()).collect()
+                };
+                include_source_ids(&loaded,ids,accepted.as_ref().map(|accepted|&accepted.ids))
+            } else {ids};
             let main_id=ids.get(&documents[0].0).map(String::as_str);
             let projected=diagnostics.iter().map(|diagnostic|project_diagnostic(diagnostic,sources,&ids,main_id)).collect::<Vec<_>>();
             Ok(json!({"valid":result.is_ok()&&!diagnostics.iter().any(|row|row.severity==Severity::Error),"diagnostics":projected,

@@ -21,7 +21,7 @@ use axum::{
 };
 use honk_config::{
     Config,
-    diagnostic::{DetailedDiagnostic, Severity},
+    diagnostic::{DetailedDiagnostic, Severity, SourceRef},
     experimental::NativeApiConfig,
     parser::{SourceLimits, SourceSnapshot},
 };
@@ -766,6 +766,55 @@ struct ValidationRequest {
     mode: String,
 }
 
+/// The path recorded for a diagnostic source in its attempt table.
+pub(super) fn diagnostic_path(source: &SourceRef) -> Option<PathBuf> {
+    source
+        .sources()
+        .metadata()
+        .get(source.index())?
+        .path
+        .clone()
+}
+
+/// Assign a source ID to every loaded source before diagnostics are projected.
+/// Submitted IDs win; an include loaded from disk reuses its accepted ID when
+/// that ID is free, and otherwise receives a generated `included-N` ID.
+pub(super) fn include_source_ids(
+    paths: &[PathBuf],
+    mut ids: HashMap<PathBuf, String>,
+    accepted_ids: Option<&HashMap<PathBuf, String>>,
+) -> HashMap<PathBuf, String> {
+    let mut used: HashSet<String> = ids.values().cloned().collect();
+    let mut unnamed = Vec::new();
+    for path in paths {
+        if ids.contains_key(path) {
+            continue;
+        }
+        match accepted_ids.and_then(|accepted| accepted.get(path)) {
+            Some(id) if used.insert(id.clone()) => {
+                ids.insert(path.clone(), id.clone());
+            }
+            _ => unnamed.push(path),
+        }
+    }
+    let mut serial = 0;
+    for path in unnamed {
+        if ids.contains_key(path) {
+            continue;
+        }
+        let id = loop {
+            serial += 1;
+            let candidate = format!("included-{serial}");
+            if !used.contains(&candidate) {
+                break candidate;
+            }
+        };
+        used.insert(id.clone());
+        ids.insert(path.clone(), id);
+    }
+    ids
+}
+
 fn project_diagnostic(
     diagnostic: &DetailedDiagnostic,
     sources: &[SourceSnapshot],
@@ -775,11 +824,9 @@ fn project_diagnostic(
     let source = sources
         .iter()
         .find(|source| source.source.same_source(&diagnostic.source));
-    let metadata = diagnostic.source.sources().metadata();
     let mapped = source.and_then(|source| ids.get(&source.path)).or_else(|| {
-        fallback
-            .and_then(|_| metadata.get(diagnostic.source.index())?.path.as_ref())
-            .and_then(|path| ids.get(path))
+        fallback?;
+        ids.get(&diagnostic_path(&diagnostic.source)?)
     });
     let source_id = mapped
         .map(String::as_str)
