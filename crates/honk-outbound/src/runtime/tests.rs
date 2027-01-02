@@ -47,14 +47,20 @@ fn canonical_node(name: &str) -> Node {
 }
 fn assert_admission(error: RuntimeRegistryError, code: &'static str, index: usize) {
     let index = index + 1;
+    assert_admission_setting(error, code, index, format!("nodes[{index}]"));
+}
+
+fn assert_admission_setting(
+    error: RuntimeRegistryError,
+    code: &'static str,
+    index: usize,
+    setting: String,
+) {
     let RuntimeRegistryError::Admission { error, .. } = error else {
         panic!("expected canonical registry admission error");
     };
     assert_eq!(error.diagnostic.code, code);
-    assert_eq!(
-        error.diagnostic.setting.to_string(),
-        format!("nodes[{index}]")
-    );
+    assert_eq!(error.diagnostic.setting.to_string(), setting);
     assert_eq!(
         error.diagnostic.value,
         honk_config::diagnostic::SafeValue::Ordinal(index)
@@ -85,7 +91,8 @@ fn registry_admission_rejects_invalid_collections() {
 
     let mut intrinsic = canonical_node("invalid-endpoint");
     intrinsic.port = 0;
-    assert_admission(
+    // A zero port names the port field, not just the node entry.
+    assert_admission_setting(
         OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
             &[intrinsic],
             1,
@@ -96,7 +103,8 @@ fn registry_admission_rejects_invalid_collections() {
         )
         .unwrap_err(),
         "invalid-config-value",
-        0,
+        1,
+        "nodes[1].port".into(),
     );
 
     let mut nil = canonical_node("nil-id");
@@ -960,10 +968,11 @@ mod fallible_factory_tests {
     fn try_ephemeral_rejects_intrinsic_invalidity_before_identity() {
         let mut node = canonical_node("invalid-ephemeral");
         node.port = 0;
-        assert_admission(
+        assert_admission_setting(
             NodeRuntime::try_ephemeral(&node).unwrap_err(),
             "invalid-config-value",
-            0,
+            1,
+            "nodes[1].port".into(),
         );
     }
 
