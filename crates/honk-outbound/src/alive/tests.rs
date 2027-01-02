@@ -195,6 +195,48 @@ async fn check_url_dns_failure_keeps_last_good_addresses() {
     );
 }
 
+/// A custom check URL whose DNS answer was empty must resolve again on the
+/// next probe: caching the empty answer keeps the group unhealthy until the
+/// URL changes or honk restarts.
+#[tokio::test]
+async fn custom_check_url_resolves_again_after_an_empty_answer() {
+    if crate::bootstrap::run_global_test_in_child(
+        "alive::tests::custom_check_url_resolves_again_after_an_empty_answer",
+    ) {
+        return;
+    }
+    struct OfflineFallback(Arc<std::sync::atomic::AtomicUsize>);
+    impl crate::bootstrap::NodeHostResolver for OfflineFallback {
+        fn lookup(&self, host: &str) -> Option<crate::bootstrap::NodeHostLookup> {
+            (host == "check.invalid").then(|| {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::ready(Err(std::io::ErrorKind::NotFound.into())))
+                    as crate::bootstrap::NodeHostLookup
+            })
+        }
+    }
+    let fallback_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(OfflineFallback(Arc::clone(
+        &fallback_calls,
+    )))));
+    let alive = AliveDialerSet::new();
+    let addr: SocketAddr = "192.0.2.1:80".parse().unwrap();
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let resolver: ResolveHook = Arc::new(move |_, _| {
+        let first = !failed.swap(true, Ordering::SeqCst);
+        Box::pin(async move {
+            anyhow::ensure!(!first, "dns timeout");
+            Ok(vec![addr])
+        })
+    });
+    alive.set_resolver(resolver);
+    let url = "http://check.invalid/";
+    assert!(alive.check_ips_for_url(url).await.unwrap().is_empty());
+    assert_eq!(alive.check_ips_for_url(url).await.unwrap(), [addr]);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    crate::bootstrap::set_node_host_resolver(None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn set_http_probe_returns_when_dns_never_resolves() {
     // Startup must not block on the check-URL DNS resolve: a resolver
